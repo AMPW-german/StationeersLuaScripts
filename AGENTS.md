@@ -16,7 +16,7 @@ The catalog-free suites load `PrinterController`/`PrinterControlConsole` by spli
 
 ```
 lua tests\test_printer_controller.lua        -- catalog-free surface; each request carries a validated cost_vector
-lua tests\test_printer_persistence.lua        -- journal + durable snapshot survive a restart (no re-reserve)
+lua tests\test_printer_persistence.lua        -- durable snapshot survives a restart (no re-reserve)
 lua tests\printer_recipe_test.lua            -- PrinterCatalog internal checks (588 recipes, 7 families)
 lua tests\test_printer_console.lua           -- console talks ONLY to Printer.Controller RPC, never storage
 lua tests\test_storage_controller_drain.lua  -- storage drain / routing
@@ -42,10 +42,10 @@ A parallel `reagent_labels` table (`hash → display name`) carries the human na
 The old "no `pcall` in the main path" convention is **overridden for the external-I/O boundary** by the adopted crash model ("guard I/O + per-task isolation + pre-send flush"). Every call to an external device in the controller is captured so a hostile payload or a missing/declining device can never halt or corrupt the chip:
 
 * every RPC handler is wrapped in `guarded()` — a thrown handler is logged and returns a controlled `handler_error`;
-* `transition()` **journals + checkpoints first, then** the guarded `ic.net.publish` — a send failure is logged and the transition is durable;
+* `transition()` **checkpoints first, then** the guarded `ic.net.publish` — a send failure is logged and the transition is durable;
 * `service_tasks()` serves each task inside a `pcall` (per-task isolation): one bad task is parked `FAILED`, logged, and cannot skip the end-of-tick `checkpoint()` or abort the rest of the queue;
 * the whole tick loop is guarded as a last line of defense;
-* a reached task requests the aggregated quantity from the storage line once (`request_storage_reservation`), guarded and **journaled before the send** so a halt recovers it without re-aggregating;
+* a reached task requests the aggregated quantity from the storage line once (`request_storage_reservation`), guarded and **checkpointed before the send** so a halt recovers it without re-aggregating;
 * a structurally invalid recipe is **logged** (`add_error`) and the controller **continues** serving the rest of the queue. The in-memory error log is capped (`ERRORS_MAX`) so a hostile caller cannot grow it unbounded.
 
 Consoles never crash: they guard their own RPC calls and surface the controller's error code to the operator.

@@ -68,6 +68,7 @@ local export_code = [[
     _exports.query_reservation = query_reservation
     _exports.printers_request = printers_request
     _exports.printers_cancel = printers_cancel
+    _exports.printers_reorder = printers_reorder
     _exports.printers_get_state = printers_get_state
     _exports.printers_get_inventory = printers_get_inventory
     _exports.register_api = register_api
@@ -85,7 +86,6 @@ local export_code = [[
     _exports.start_print = start_print
     _exports.stop_print = stop_print
     _exports.printer_status = printer_status
-    _exports.record_residue = record_residue
     _exports.verify_topology = verify_topology
     return _exports
 ]]
@@ -364,6 +364,35 @@ local function new_module()
     chunk_run.state.printers["pipebender-ref"] = { ref_id = "pipebender-ref", family = 2 }
     chunk_run.register_api()
     return chunk_run
+end
+
+-- Walk a task through the queued -> delivering -> ready -> active lifecycle:
+-- the first service pass arms the route and fires the storage sends; the test
+-- then stamps the route's whole-load verdict (its real job in the chip),
+-- releases the route, and services through the ready/start passes (counter
+-- clear issued one pass, verified the next).
+local function deliver_and_start(m, task)
+    m.service_one(task)              -- queued -> delivering
+    task.resources_state = "delivered"
+    task.load_confirmed = true
+    m.state.route = nil
+    m.service_one(task)              -- delivering -> ready
+    m.service_one(task)              -- ready: issue the counter clear
+    m.service_one(task)              -- ready: verify -> recipe + claim -> active
+end
+
+-- Push one stack through the ingress sorter and let the route meter it. The
+-- mock slot does not auto-clear after Output, so the test empties it to model
+-- the item leaving the import slot.
+local function feed_ingress(m, ingress_ref, hash, qty)
+    ctx.slots[ingress_ref] = ctx.slots[ingress_ref] or {}
+    ctx.slots[ingress_ref][0] = {
+        [LST_MOCK.Occupied] = 1,
+        [LST_MOCK.OccupantHash] = hash,
+        [LST_MOCK.Quantity] = qty or 1,
+    }
+    m.service_route()
+    ctx.slots[ingress_ref][0][LST_MOCK.Occupied] = 0
 end
 
 --------------------------------------------
@@ -668,8 +697,8 @@ do
         return { api_version = 1, ok = true }
     end
 
-    -- A queued task transitions to ACTIVE on service and drives RecipeHash +
-    -- Activate on its printer (no commission gate in v2).
+    -- A queued task arms its delivery on service (prefetch); the printer only
+    -- starts once the load is inside and the task is next for its family.
     local r = m.printers_request(
         { api_version = 2, client_request_id = "act-1", count = 3, item = "IronBar",
           family_id = 1, cost_vector = { Iron = 2 } },
@@ -677,32 +706,36 @@ do
     )
     local task = m.state.tasks[r.task_id]
     -- The job's reagent mass is 2g x 3 = 6: the machine starts empty and the
-    -- load lands between passes. Activate is pressed once when the reagent
-    -- DELTA over the pre-delivery baseline covers the whole job, not before.
+    -- load lands between passes. Activate is pressed once the load is
+    -- confirmed inside, not before.
     ctx.reads["autolathe-ref"] = { [LT_MOCK.Reagents] = 0 }
     m.service_one(task)
-    ok(task.state == "active", "6.1 the serviced task is active")
+    ok(task.state == "delivering", "6.1 the serviced task is delivering")
     ok(m.printer_status(1) == "waiting_resources",
         "6.1 status is waiting_resources while the load is still flying")
     ctx.reads["autolathe-ref"][LT_MOCK.Reagents] = 6
-    -- The ACTIVE branch verifies the cleared counter on the next pass (the
-    -- clear is issued one pass, verified 0 the next), then RecipeHash;
-    -- Activate waits for delivered reagent mass on the following pass.
+    -- The whole load is confirmed inside and the route releases -> ready;
+    -- start_print's clear is issued on one ready pass and verified on the
+    -- next; Activate waits for the first active pass.
+    task.load_confirmed = true
+    m.state.route = nil
+    m.service_one(task)
+    ok(task.state == "ready", "6.1 the delivered task waits ready for its turn")
     m.service_one(task)
     ok(last_write("autolathe-ref", LT_MOCK.ClearMemory) == 1,
         "6.1 the export counter is cleared once before the run starts")
     m.service_one(task)
+    ok(task.state == "active", "6.1 the task starts once next for its family")
     local rh = last_write("autolathe-ref", LT_MOCK.RecipeHash)
     ok(type(rh) == "number" and rh ~= 0, "6.2 RecipeHash was written to the printer")
+    m.service_one(task)
     ok(last_write("autolathe-ref", LT_MOCK.Activate) == 1,
         "6.3 Activate=1 was written to the printer")
     ok(m.printer_status(1) == "printing",
         "6.3 status is printing only once the printer was activated")
     ok(m.state.active_task_by_printer["autolathe-ref"] == task.task_id,
         "6.4 the printer is bound to the task")
-    -- storage was asked for the aggregated grams (storage handler absent ->
-    -- guarded decline is logged, task still runs, marked waiting)
-    ok(task.resources_state == "failed" or task.resources_state == "delivered",
+    ok(task.resources_state == "delivered",
         "6.5 resources_state is surfaced on the task")
 
     -- progress follows the hardware counter (Reagents stays mocked above)
@@ -734,7 +767,7 @@ do
         OWNER
     )
     local task2 = m.state.tasks[r2.task_id]
-    m.service_one(task2)
+    deliver_and_start(m, task2)
     ctx.reads["autolathe-ref"] = { [LT_MOCK.Error] = 1 }
     m.service_one(task2)
     ok(task2.state == "failed" and task2.error_code == "printer_fault",
@@ -825,23 +858,19 @@ do
     -- 2g x 4 = 8g reagent mass landing on board primes the single Activate
     -- press: the machine starts empty, then the load arrives.
     ctx.reads["autolathe-ref"] = { [LT_MOCK.Reagents] = 0 }
-    m.service_one(task)
+    deliver_and_start(m, task)
     ok(task.state == "active", "9.1 the task is active")
     ctx.reads["autolathe-ref"][LT_MOCK.Reagents] = 8
-    m.service_one(task) -- start_print captures the baseline on the ACTIVE pass
     ctx.reads["autolathe-ref"][LT_MOCK.ExportCount] = 1
     m.service_one(task)
     ok(task.done_count == 1, "9.1 one item produced before cancel")
 
-    -- simulate 8g delivered on the storage line (2g x 4 requested)
-    task.delivered_reagents[9] = 8
     local c = m.printers_cancel({ api_version = 2, task_id = r.task_id }, OWNER)
     ok(c.ok == true and c.state == "cancelled", "9.2 an active task can be cancelled")
     ok(last_write("autolathe-ref", LT_MOCK.Activate) == 0,
         "9.2 cancelling stops the printer")
-    -- residue = delivered(8) - consumed(2 x done_count(1)) = 6
-    ok(m.state.residue[1] and m.state.residue[1][9] == 6,
-        "9.2 delivered-but-unconsumed grams land in the residue ledger")
+    ok(m.state.reserved[OWNER] == nil,
+        "9.2 the cancel released the reservation")
 
     -- a queued task for the family keeps ejection from starting
     local r2 = m.printers_request(
@@ -872,18 +901,21 @@ do
     ok(task3.state == "queued", "9.5 a new task stays queued during ejection")
 
     -- the cycle runs to completion even though the task is now live:
-    -- elapsed past the bound + empty reads -> eject_end closes Open and
-    -- clears the residue ledger.
+    -- elapsed past the bound -> eject_end closes Open.
     m.state.tick = 100
     m.service_ejection()
     ok(m.state.ejecting[1] == nil, "9.6 the cycle closes at its bound")
     ok(last_write("autolathe-ref", LT_MOCK.Open) == 0,
         "9.6 Open=0 after the eject completes")
-    ok(m.state.residue[1] == nil, "9.6 residue cleared after ejection")
+    -- the dump landed (printer reads empty): no new cycle starts
+    ctx.reads["autolathe-ref"][LT_MOCK.Reagents] = 0
+    m.service_ejection()
+    ok(m.state.ejecting[1] == nil, "9.6 a drained printer does not restart the cycle")
 
-    -- with the eject closed the queued task proceeds normally
+    -- with the eject closed the queued task starts its delivery normally
     m.service_one(task3)
-    ok(task3.state == "active", "9.7 the queued task starts after ejection ends")
+    ok(task3.state == "delivering",
+        "9.7 the queued task starts delivering after ejection ends")
 end
 
 --------------------------------------------
@@ -998,7 +1030,7 @@ do
     )
     local task = m.state.tasks[r.task_id]
     m.service_one(task)
-    ok(task.state == "active", "12.1 the reached task goes active")
+    ok(task.state == "delivering", "12.1 the reached task starts delivering")
     ok(m.state.route ~= nil and m.state.route.task_id == task.task_id,
         "12.1 the transfer route is armed for this task")
     ok(last_write("feed-auto", LT_MOCK.Mode) == 1,
@@ -1028,26 +1060,33 @@ do
     local taskB = m2.state.tasks[rB.task_id]
     m2.service_one(taskA)
     m2.service_one(taskB)
-    ok(taskA.state == "active" and taskB.state == "queued",
+    ok(taskA.state == "delivering" and taskB.state == "queued",
         "12.2 the bus serializes: the second task stays queued")
     ok(m2.state.route.task_id == taskA.task_id,
         "12.2 the route belongs to the first transfer")
 
     -- 12.3 release requires the WHOLE aggregate load inside the printer --
     -- releasing on first movement let a late reagent delivery ride the bus
-    -- past every flip to the output classifier. fx-1 needs 3 items.
+    -- past every flip to the output classifier. fx-1 needs hash 9 x2 and
+    -- hash 42 x1: the ingress sorter must release both stacks (WHAT) and the
+    -- printer ImportCount must cover both stack imports (THAT).
     task.resources_state = "delivered"
-    ctx.reads["autolathe-ref"] = { [LT_MOCK.ImportCount] = 0 }
-    m.service_route()
-    ok(m.state.route ~= nil, "12.3 route holds while import is unconfirmed")
+    ctx.reads["autolathe-ref"] = {
+        [LT_MOCK.ImportCount] = 0, [LT_MOCK.Reagents] = 0,
+    }
+    feed_ingress(m, "ingress-ref", 9, 2)
+    feed_ingress(m, "ingress-ref", 42, 1)
+    ok(m.state.route ~= nil, "12.3 route holds while printer imports are unconfirmed")
     ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 1
     for _ = 1, 6 do m.service_route() end
     ok(m.state.route ~= nil,
         "12.3 route holds while only part of the load is in")
-    ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 3
+    ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 0
+    m.service_route()
+    ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 1
     for _ = 1, 6 do m.service_route() end
     ok(m.state.route == nil,
-        "12.3 route releases once the full load is in + settle")
+        "12.3 imports before and after a counter reset are accumulated")
     ok(last_write("feed-auto", LT_MOCK.Mode) == 0,
         "12.3 the bus is back to all-through after release")
 
@@ -1073,28 +1112,29 @@ do
         [LST_MOCK.Occupied] = 1, [LST_MOCK.OccupantHash] = 9,
         [LST_MOCK.Quantity] = 2 } }
     m.state.route = { task_id = task.task_id, family_id = 1,
-        hashes = { [9] = true }, started = 0, saw_import = true, settle = 0 }
+        hashes = { [9] = true }, last_imports = 0, import_received = 0,
+        started = 0, saw_import = true, settle = 0 }
     task.state = "active"
     task.resources_state = "delivered"
     m.service_route()
-    ok(last_write("ingress-ref", LT_MOCK.Output) == 2,
-        "12.5 an expected hash is steered to the bus (Export2)")
+    ok(last_write("ingress-ref", LT_MOCK.Output) == 1,
+        "12.5 an expected hash is steered to the bus (side lane, Chute Output 2)")
     ctx.slots["ingress-ref"][0][LST_MOCK.OccupantHash] = 555
     m.service_route()
-    ok(last_write("ingress-ref", LT_MOCK.Output) == 1,
-        "12.5 a stray hash bounces to the storage return (Export)")
+    ok(last_write("ingress-ref", LT_MOCK.Output) == 0,
+        "12.5 a stray hash bounces to the storage return (straight, Chute Output)")
 
-    -- 12.6 residue inside the machine cannot fake a complete load: the route
-    -- releases on the reagent DELTA over its own pre-delivery baseline, so
-    -- leftover mass plus a partial load cannot release it while later
-    -- reagent deliveries still ride the bus.
+    -- 12.6 printer imports alone cannot release the route: the ingress
+    -- sorter must first prove the expected reagent quantities went onto the
+    -- bus (WHAT), then the printer ImportCount proves they arrived (THAT).
     local m4 = new_module()
     m4.state.feed_refs[1] = { "feed-auto" }
+    m4.state.ingress_ref = "ingress-ref"
     ctx.storage_handler = function(method, payload)
         return { api_version = 1, ok = true }
     end
-    ctx.reads["autolathe-ref"] = { [LT_MOCK.Reagents] = 5,
-        [LT_MOCK.ImportCount] = 0 }
+    ctx.reads["autolathe-ref"] = { [LT_MOCK.ImportCount] = 0,
+        [LT_MOCK.Reagents] = 5 }
     local r4 = m4.printers_request(
         { api_version = 2, client_request_id = "fx-5", count = 1, item = "Glass",
           family_id = 1, cost_vector = { [9] = 10 } },
@@ -1104,23 +1144,23 @@ do
     m4.service_one(task4)
     ok(m4.state.route ~= nil, "12.6 route armed")
     task4.resources_state = "delivered"
-    -- residue 5 + the first 5 of the load: absolute mass 10 already meets the
-    -- need, but only 5 of the job's mass actually arrived so far.
-    ctx.reads["autolathe-ref"][LT_MOCK.Reagents] = 10
+    -- Foreign/residue imports move the counter, but the ingress sorter has
+    -- released nothing yet, so the load is not proven.
+    ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 10
     for _ = 1, 6 do m4.service_route() end
     ok(m4.state.route ~= nil,
-        "12.6 residue-inflated reagent mass cannot release the route early")
-    ctx.reads["autolathe-ref"][LT_MOCK.Reagents] = 15
+        "12.6 printer imports alone cannot release the route early")
+    feed_ingress(m4, "ingress-ref", 9, 10)
     for _ = 1, 6 do m4.service_route() end
     ok(m4.state.route == nil,
-        "12.6 the route releases once the load's mass delta is inside")
+        "12.6 the route releases once ingress WHAT and printer THAT agree")
 
     -- 12.7 a lifetime ImportCount read at route-open cannot fake completion:
-    -- ClearMemory fires at start_print (after the arm), so the pre-clear
-    -- tally must rebase instead of releasing the route before the gold
-    -- arrives -- the live failure where the feeders dropped mid-delivery.
+    -- ClearMemory resets the counter after the route arms, and only the new
+    -- task's post-clear stack imports may satisfy the ingress-released count.
     local m5 = new_module()
     m5.state.feed_refs[1] = { "feed-auto" }
+    m5.state.ingress_ref = "ingress-ref"
     ctx.storage_handler = function(method, payload)
         return { api_version = 1, ok = true }
     end
@@ -1135,15 +1175,64 @@ do
     m5.service_one(task5)
     ok(m5.state.route ~= nil, "12.7 route armed")
     task5.resources_state = "delivered"
-    -- post-clear counter: only 2 of the job's 3 items are in so far
-    ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 2
+    -- The ingress sorter releases the three expected stacks; the printer
+    -- counter still reads its lifetime 47, so nothing post-baseline arrived.
+    feed_ingress(m5, "ingress-ref", 9, 1)
+    feed_ingress(m5, "ingress-ref", 9, 1)
+    feed_ingress(m5, "ingress-ref", 9, 1)
     for _ = 1, 6 do m5.service_route() end
     ok(m5.state.route ~= nil,
         "12.7 the lifetime tally cannot release the route early")
+    -- ClearMemory rebases the counter; three post-clear stack imports match
+    -- the three stacks the ingress sorter released.
+    ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 0
+    m5.service_route()
     ctx.reads["autolathe-ref"][LT_MOCK.ImportCount] = 3
     for _ = 1, 6 do m5.service_route() end
     ok(m5.state.route == nil,
-        "12.7 the route releases once the post-clear count completes")
+        "12.7 the route releases once the post-clear stack count completes")
+
+    local m6 = new_module()
+    m6.state.feed_refs[1] = { "feed-auto" }
+    ctx.storage_handler = function(method, payload)
+        return { api_version = 1, ok = true }
+    end
+    ctx.reads["autolathe-ref"] = {
+        [LT_MOCK.ImportCount] = 0, [LT_MOCK.Reagents] = 0,
+    }
+    local r6 = m6.printers_request(
+        { api_version = 2, client_request_id = "fx-7", count = 1, item = "Glass",
+          family_id = 1, cost_vector = { [9] = 2 } },
+        OWNER
+    )
+    local task6 = m6.state.tasks[r6.task_id]
+    m6.service_one(task6)
+    task6.resources_state = "delivered"
+    m6.state.tick = m6.state.route.started + 240
+    m6.service_route()
+    m6.service_one(task6)
+    ok(task6.state == "failed",
+        "12.8 an unconfirmed transfer fails instead of leaving an inactive task blocking the queue")
+
+    local m7 = new_module()
+    m7.state.feed_refs[1] = { "feed-auto" }
+    m7.state.tasks["resumed-active"] = {
+        task_id = "resumed-active", family_id = 1, state = "active",
+        resources_state = "delivered", load_confirmed = true,
+        count = 1, cost_total = 1, cost_vector = { [9] = 1 },
+    }
+    m7.state.route = {
+        task_id = "resumed-active", family_id = 1, hashes = { [9] = true },
+        started = 0, last_imports = 0, import_received = 0, settle = 0,
+    }
+    m7.state.tick = 240
+    ctx.reads["autolathe-ref"] = {
+        [LT_MOCK.ImportCount] = 0, [LT_MOCK.Reagents] = 0,
+    }
+    m7.service_route()
+    ok(m7.state.tasks["resumed-active"].load_confirmed and
+        m7.state.tasks["resumed-active"].resources_state == "delivered",
+        "12.9 a retry timeout does not invalidate a load already confirmed active")
 end
 
 --------------------------------------------
@@ -1168,11 +1257,19 @@ do
         OWNER
     )
     local task = m.state.tasks[r.task_id]
+    -- queued -> delivering, then the delivery verdict lands and the task
+    -- parks ready for its turn; the start sequence retries inside ready.
+    m.service_one(task)
+    task.load_confirmed = true
+    task.resources_state = "delivered"
+    m.state.route = nil
+    m.service_one(task)
+    ok(task.state == "ready", "13.1 the delivered task waits ready")
     local real_read = ctx.ic.read_id
     ctx.ic.read_id = function() error("device gone") end
     m.service_one(task)
     ctx.ic.read_id = real_read
-    ok(task.state == "active" and task.export_baseline == nil,
+    ok(task.state == "ready" and task.export_baseline == nil,
         "13.1 an unreadable counter leaves the task unstarted, not baseline 0")
     ok(last_write("autolathe-ref", LT_MOCK.Activate) ~= 1,
         "13.1 Activate was not written without a counter baseline")
@@ -1180,11 +1277,11 @@ do
     -- pre-clear tally -> the baseline is refused and the clear re-issued
     ctx.reads["autolathe-ref"][LT_MOCK.ExportCount] = 4
     m.service_one(task)
-    ok(task.export_baseline == nil and task.state == "active",
+    ok(task.export_baseline == nil and task.state == "ready",
         "13.1 a stale pre-clear tally is not adopted; the task retries")
     -- the re-issued clear landed: the next verify reads 0 -> baseline adopted
     m.service_one(task)
-    ok(task.export_baseline == 0,
+    ok(task.export_baseline == 0 and task.state == "active",
         "13.1 the verified post-clear counter is the baseline (always 0)")
     ctx.reads["autolathe-ref"][LT_MOCK.ExportCount] = 1
     m.service_one(task)
@@ -1207,7 +1304,8 @@ do
         OWNER
     )
     local task2 = m2.state.tasks[r2.task_id]
-    m2.service_one(task2)
+    -- product_hash is assigned by start_print, so the task must reach active.
+    deliver_and_start(m2, task2)
     local product = task2.product_hash
     ok(type(product) == "number", "13.2 the task knows its product hash")
     -- the counter stays at its cleared 0; only classifier transits are seen
@@ -1215,8 +1313,8 @@ do
         [LST_MOCK.Occupied] = 1, [LST_MOCK.OccupantHash] = product,
         [LST_MOCK.Quantity] = 1 } }
     m2.service_route()
-    ok(last_write("classifier-ref", LT_MOCK.Output) == 2,
-        "13.2 the product is steered to the collection leg (Export2)")
+    ok(last_write("classifier-ref", LT_MOCK.Output) == 0,
+        "13.2 the product is steered to the collection leg (straight, Chute Output)")
     -- the same item re-arrives at the sorter every tick it waits; it must
     -- not move done_count at all -- ExportCount is the sole progress source
     for _ = 1, 5 do m2.service_route() end
@@ -1231,7 +1329,7 @@ do
     ctx.slots["classifier-ref"][0][LST_MOCK.OccupantHash] = 9
     m2.service_route()
     ok(last_write("classifier-ref", LT_MOCK.Output) == 1,
-        "13.2 a reagent-hash transit routes back to storage (Export)")
+        "13.2 a reagent-hash transit routes back to storage (side, Chute Output 2)")
     ctx.slots["classifier-ref"][0][LST_MOCK.OccupantHash] = 777
     m2.service_route()
     ok(m2.state.classifier_unknown[777],
@@ -1294,6 +1392,225 @@ do
     m.state.printer_by_name[5] = nil
     ok(not pcall(m.verify_topology),
         "14.5 a missing printer family fails the gate")
+end
+
+print("\n[TEST 15] active task reordering and resume")
+
+do
+    local m = new_module()
+    local printer_ref = "auto-printer"
+    m.state.printer_by_name[1] = printer_ref
+    m.state.printers[printer_ref] = {}
+    m.state.active_task_by_printer[printer_ref] = "auto-active"
+    m.state.task_order = { "auto-done", "tool-1", "auto-active", "auto-next" }
+    m.state.tasks = {
+        ["auto-done"] = { task_id = "auto-done", family_id = 1, state = "completed" },
+        ["tool-1"] = { task_id = "tool-1", family_id = 5, state = "queued" },
+        ["auto-active"] = {
+            task_id = "auto-active", family_id = 1, state = "active",
+            printer_ref = printer_ref, item = "IronBar", owner = OWNER,
+            reservation_id = "active-reservation", count = 5, done_count = 2,
+            export_baseline = 2, activated = true, resources_state = "delivered",
+            load_confirmed = false,
+        },
+        ["auto-next"] = {
+            task_id = "auto-next", family_id = 1, state = "queued",
+            item = "Pipe", count = 1,
+        },
+    }
+    ctx.reads[printer_ref] = {
+        [LT_MOCK.ExportCount] = 5, [LT_MOCK.CompletionRatio] = 0.5,
+    }
+
+    local moved = m.printers_reorder({
+        api_version = 2, task_id = "auto-active", direction = "down",
+    })
+    ok(moved.ok and m.state.task_order[3] == "auto-next" and
+        m.state.task_order[4] == "auto-active",
+        "15.1 the active task can move behind the next same-family task")
+    ok(m.state.task_order[2] == "tool-1",
+        "15.1 other printer families keep their queue slot")
+    ok(m.state.tasks["auto-active"].state == "paused" and
+        m.state.tasks["auto-active"].done_count == 3 and
+        m.state.tasks["auto-active"].load_confirmed and
+        m.state.active_task_by_printer[printer_ref] == nil,
+        "15.2 moving the active task pauses it and preserves completed items")
+    ok(ctx.writes[printer_ref][LT_MOCK.Activate] == 0,
+        "15.2 pausing deactivates the printer")
+
+    local boundary = m.printers_reorder({
+        api_version = 2, task_id = "auto-next", direction = "up",
+    })
+    ok(not boundary.ok and boundary.code == "queue_boundary",
+        "15.3 moving beyond the family queue boundary is rejected")
+
+    local moved_active_back = m.printers_reorder({
+        api_version = 2, task_id = "auto-next", direction = "down",
+    })
+    ok(moved_active_back.ok and m.state.task_order[3] == "auto-active",
+        "15.4 moving the successor down puts the paused task back at the head")
+
+    local active_task = m.state.tasks["auto-active"]
+    m.service_one(active_task)
+    ok(active_task.state == "ready",
+        "15.5 a paused task returns to ready when it reaches the head")
+    m.service_one(active_task)
+    m.service_one(active_task)
+    m.service_one(active_task)
+    ok(active_task.state == "active" and active_task.done_count == 3 and
+        ctx.writes[printer_ref][LT_MOCK.Activate] == 1 and
+        m.state.active_task_by_printer[printer_ref] == active_task.task_id,
+         "15.5 the task resumes with its completed-count progress intact")
+end
+
+print("\n[TEST 16] switching jobs preserves an in-flight delivery across reset")
+
+do
+    local m = new_module()
+    local printer_ref = "auto-printer"
+    m.state.feed_refs[1] = { "feed-auto" }
+    m.state.printer_by_name[1] = printer_ref
+    m.state.printers[printer_ref] = {}
+    m.state.task_order = { "old-job", "new-job" }
+    m.state.tasks = {
+        ["old-job"] = {
+            task_id = "old-job", family_id = 1, state = "ready",
+            printer_ref = printer_ref, item = "ItemCableCoilHeavy", owner = OWNER,
+            reservation_id = "old-reservation", count = 20, done_count = 0,
+            cost_total = 2, cost_vector = { [9] = 2 },
+            resources_state = "delivered",
+            load_confirmed = true,
+        },
+        ["new-job"] = {
+            task_id = "new-job", family_id = 1, state = "delivering",
+            printer_ref = printer_ref, item = "ItemCableCoilSuperHeavy",
+            owner = OWNER, reservation_id = "new-reservation", count = 20,
+            cost_total = 2, cost_vector = { [9] = 2 },
+            done_count = 0, resources_state = "delivered",
+        },
+    }
+    ctx.reads[printer_ref] = {
+        [LT_MOCK.ExportCount] = 0, [LT_MOCK.CompletionRatio] = 0,
+        [LT_MOCK.ImportCount] = 0, [LT_MOCK.Reagents] = 40,
+    }
+    m.state.route = {
+        task_id = "new-job", family_id = 1, hashes = { [9] = true },
+        expected = { [9] = 40 }, seen = { [9] = 40 }, seen_stacks = 1,
+        started = 0, last_imports = 0,
+        import_received = 0, saw_import = false, import_complete = false,
+        settle = 0,
+    }
+
+    m.service_route()
+    ctx.reads[printer_ref][LT_MOCK.ImportCount] = 40
+    m.service_one(m.state.tasks["old-job"])
+    ok(m.state.route.import_received == 40,
+        "16.1 starting the current job accounts for successor imports before clearing counters")
+
+    local next_task = m.state.tasks["new-job"]
+    for _ = 1, 10 do
+        m.service_route()
+    end
+    m.service_one(next_task)
+    m.service_one(m.state.tasks["old-job"])
+    m.service_one(m.state.tasks["old-job"])
+    local moved = m.printers_reorder({
+        api_version = 2, task_id = "new-job", direction = "up",
+    })
+    ok(moved.ok and m.state.tasks["old-job"].state == "paused",
+        "16.2 switching jobs pauses the previous active task")
+
+    m.service_one(next_task)
+    m.service_one(next_task)
+    m.service_one(next_task)
+    ok(next_task.state == "active" and next_task.activated and
+        m.state.active_task_by_printer[printer_ref] == next_task.task_id,
+        "16.3 the fully delivered successor claims and activates the printer")
+    ok(last_write(printer_ref, LT_MOCK.RecipeHash) == next_task.product_hash,
+        "16.3 the printer recipe switches to the successor item")
+    ok(next_task.load_confirmed and next_task.resources_state == "delivered",
+        "16.4 resetting printer counters does not lose the delivered-load verdict")
+end
+
+print("\n[TEST 17] late successor delivery overlaps printing and still confirms")
+
+do
+    local m = new_module()
+    local printer_ref = "auto-printer"
+    m.state.feed_refs[1] = { "feed-auto" }
+    m.state.ingress_ref = "ingress-ref"
+    m.state.printer_by_name[1] = printer_ref
+    m.state.printer_by_name["autolathe"] = printer_ref
+    m.state.printers[printer_ref] = { ref_id = printer_ref, family = 1 }
+    ctx.storage_handler = function(method, payload)
+        return { api_version = 1, ok = true }
+    end
+
+    local old_resp = m.printers_request({
+        api_version = 2, client_request_id = "late-old", count = 20,
+        item = "ItemCableCoilHeavy", family_id = 1,
+        cost_vector = { [9] = 0.5, [10] = 0.5 },
+    }, OWNER)
+    local new_resp = m.printers_request({
+        api_version = 2, client_request_id = "late-new", count = 20,
+        item = "ItemCableCoilSuperHeavy", family_id = 1,
+        cost_vector = { [11] = 0.5, [12] = 0.5 },
+    }, OWNER)
+    local old_task = m.state.tasks[old_resp.task_id]
+    local new_task = m.state.tasks[new_resp.task_id]
+
+    deliver_and_start(m, old_task)
+    m.service_one(old_task)   -- active -> activated while it prints
+    ok(old_task.state == "active" and old_task.activated,
+        "17.1 the predecessor is printing before the successor delivers")
+
+    ctx.reads[printer_ref] = {
+        [LT_MOCK.ExportCount] = 0, [LT_MOCK.ImportCount] = 0,
+        [LT_MOCK.Reagents] = 20, [LT_MOCK.CompletionRatio] = 0,
+    }
+    m.service_one(new_task)
+    ok(new_task.state == "delivering" and m.state.route ~= nil and
+        m.state.route.task_id == new_task.task_id,
+        "17.2 the successor delivery overlaps the active print")
+    ok(m.state.route.expected[11] == 10 and m.state.route.expected[12] == 10,
+        "17.2 the route meters the successor's per-reagent quantities")
+
+    feed_ingress(m, "ingress-ref", 11, 10)
+    feed_ingress(m, "ingress-ref", 12, 10)
+    ok(m.state.route ~= nil and not m.state.route.import_complete,
+        "17.3 WHAT is proven but THAT still waits for printer imports")
+
+    -- The predecessor keeps consuming (Reagents falls) while only one of the
+    -- two successor stacks has been imported: the old Reagents-delta check
+    -- would see a negative delta here and stall forever.
+    ctx.reads[printer_ref][LT_MOCK.Reagents] = 15
+    ctx.reads[printer_ref][LT_MOCK.ImportCount] = 1
+    for _ = 1, 6 do m.service_route() end
+    ok(m.state.route ~= nil and not m.state.route.import_complete,
+        "17.4 predecessor consumption cannot mask the successor's imports")
+
+    ctx.reads[printer_ref][LT_MOCK.ImportCount] = 2
+    for _ = 1, 6 do m.service_route() end
+    ok(m.state.route == nil and new_task.load_confirmed == true,
+        "17.5 the route releases after the last ingress stack is imported")
+
+    local moved = m.printers_reorder({
+        api_version = 2, task_id = new_task.task_id, direction = "up",
+    })
+    ok(moved.ok and old_task.state == "paused",
+        "17.6 switching jobs pauses the previous active task")
+
+    m.service_one(new_task)   -- delivering -> ready
+    m.service_one(new_task)   -- ready: issue the counter clear
+    m.service_one(new_task)   -- ready: verify -> recipe + claim -> active
+    m.service_one(new_task)   -- active -> activated
+    ok(new_task.state == "active" and new_task.activated and
+        m.state.active_task_by_printer[printer_ref] == new_task.task_id,
+        "17.7 the successor claims and activates the printer")
+    ok(last_write(printer_ref, LT_MOCK.RecipeHash) == new_task.product_hash,
+        "17.7 the printer recipe switches to the successor item")
+    ok(old_task.state == "paused",
+        "17.7 the predecessor stays paused behind the successor")
 end
 
 --------------------------------------------

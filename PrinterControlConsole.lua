@@ -14,8 +14,9 @@
 -- applies on the next console reload).
 --
 -- Pages: "main" (3x2 printer tiles + queue bar), "printer" (one family: its
--- task bar + locked recipe list), "recipes" (filtered/paginated catalog +
--- request bar), "tasks" (per-family queue rows + task-detail overlay).
+-- task bar + locked recipe list), "recipes" (filtered/paginated catalog),
+-- "tasks" (per-family queue rows + task-detail overlay). Clicking a recipe
+-- card opens the create-task overlay (qty steppers + full reagent list).
 
 local API_VERSION = 2
 local POLL_INTERVAL = 1.0
@@ -89,7 +90,15 @@ local TERMINAL_STATES = {
     completed = true, failed = true, cancelled = true, aborted = true,
 }
 local CANCELLABLE_STATES = {
-    queued = true, paused = true, active = true, awaiting_output = true,
+    queued = true, paused = true, delivering = true, ready = true,
+    active = true, awaiting_output = true,
+}
+-- Task states before production starts (rendered with the queued styling).
+local PREPRINT_STATES = {
+    queued = true, paused = true, delivering = true, ready = true,
+}
+local REORDERABLE_STATES = {
+    queued = true, paused = true, delivering = true, ready = true, active = true,
 }
 
 -- ================== Helpers ==================
@@ -255,8 +264,13 @@ local state = {
     nav = {},
     page_family = nil,          -- family id when page == "printer"
     task_filter_family = nil,   -- family id highlight on the tasks page
+    task_search = "",
+    task_collapsed = {},
     detail_task_id = nil,       -- open task-detail overlay
     detail_task = nil,          -- last-rendered task snapshot for the overlay
+    create_open = false,        -- open create-task overlay
+    create_family = nil,        -- overlay family (CONTROLLER family name)
+    create_recipe = nil,        -- overlay catalog recipe key
     -- Recipe filters shared by the recipes page and the printer page list.
     filters = {
         family = nil,           -- catalog key; nil = all families
@@ -277,8 +291,6 @@ local state = {
     last_sig = nil,             -- structural signature of the last render
     last_rendered_revision = nil,
     preferences = {
-        selected_family = nil,  -- CONTROLLER family name (payload-facing)
-        selected_recipe = nil,  -- catalog recipe key (prefab name)
         selected_quantity = 1,
     },
     request_sequence = 0,
@@ -358,8 +370,6 @@ local function persist_preferences()
         page_family = state.page_family,
         task_filter_family = state.task_filter_family,
         filters = state.filters,
-        selected_family = state.preferences.selected_family,
-        selected_recipe = state.preferences.selected_recipe,
         selected_quantity = state.preferences.selected_quantity,
     }
     local ok, encoded = pcall(util.json.encode, prefs_to_save)
@@ -381,8 +391,6 @@ local function restore_preferences()
                     state.filters[k] = v
                 end
             end
-            state.preferences.selected_family = decoded.selected_family
-            state.preferences.selected_recipe = decoded.selected_recipe
             if decoded.selected_quantity then
                 state.preferences.selected_quantity = decoded.selected_quantity
             end
@@ -550,8 +558,8 @@ end
 
 -- Submits a print job to the controller. Returns the client request id.
 function submit_request()
-    local family = state.preferences.selected_family
-    local recipe = state.preferences.selected_recipe
+    local family = state.create_family
+    local recipe = state.create_recipe
     if not family or not recipe then
         state.last_error = "no recipe selected"
         state.ui_dirty = true
@@ -637,6 +645,26 @@ function cancel_task(task_id, reason)
     end)
 end
 
+function reorder_task(task_id, direction)
+    local payload = {
+        api_version = API_VERSION,
+        task_id = task_id,
+        direction = direction,
+        requester_id = state.console_uuid,
+    }
+    safe_rpc_call("printers.reorder", payload, function(result, rpc_err)
+        if result and result.ok then
+            state.last_error = nil
+            fetch_controller_state()
+        else
+            local code = tostring(rpc_err or (result and (result.err_code or result.code)))
+            state.last_error = "reorder failed: " .. code
+            print("PrinterConsole: reorder failed: " .. code)
+        end
+        state.ui_dirty = true
+    end)
+end
+
 -- ================== UI data helpers ==================
 
 local function get_status_pill_text()
@@ -698,7 +726,7 @@ local function printer_status_of(family_id)
 end
 
 local function task_ratio(t)
-    if t.state == "queued" or t.state == "paused" then return 0 end
+    if PREPRINT_STATES[t.state] then return 0 end
     if t.count and t.count > 0 then
         return math.min(1, ((t.done_count or 0) + (t.partial or 0)) / t.count)
     end
@@ -749,28 +777,36 @@ local function max_buildable(entry)
 end
 
 -- Reagent availability rows for one recipe entry:
---   { name, grams, hash, avail, status } with status = "ok" | "limit" | "short".
-local function reagent_rows(entry)
+--   { name, grams, need, hash, avail, status } where need = grams * qty and
+--   status = "ok" | "limit" | "short".
+local function reagent_rows(entry, qty)
     local inv = state.inventory and state.inventory.map
+    local scale = qty or 1
     local rows = {}
     for reagent, grams in pairs(entry.reagents or {}) do
         if type(reagent) == "string" and type(grams) == "number" and grams > 0 then
             local h = reagent_hash(reagent)
-            local avail = (inv and h and inv[h] and inv[h].available) or nil
+            local avail
+            if inv and h then
+                local stored = inv[h]
+                avail = stored and stored.available or 0
+            end
             rows[#rows + 1] = {
                 name = display_name(reagent), grams = grams,
+                need = math.ceil(grams * scale),
                 hash = h, avail = avail,
             }
         end
     end
     table.sort(rows, function(a, b) return a.name < b.name end)
-    -- Status: red when the reagent cannot build even one item; otherwise the
-    -- single limiting reagent (the one that fixes max-buildable) is yellow.
+    -- Status: red when the stored amount cannot cover the requested quantity;
+    -- otherwise the single limiting reagent (the one that fixes max-buildable)
+    -- is yellow.
     local min_ratio
     for _, r in ipairs(rows) do
         if r.avail == nil then
             r.status = "ok"
-        elseif r.avail < r.grams then
+        elseif r.avail < r.need then
             r.status = "short"
         else
             local ratio = r.avail / r.grams
@@ -824,12 +860,14 @@ end
 local function structural_sig()
     local parts = {
         tostring(state.page), tostring(state.page_family),
-        tostring(state.task_filter_family), tostring(state.detail_task_id),
+        tostring(state.task_filter_family), tostring(state.task_search),
+        tostring(state.detail_task_id),
+        tostring(state.create_open),
         tostring(state.filters.family), tostring(state.filters.source),
         tostring(state.filters.search), tostring(state.filters.buildable_only),
         tostring(state.filters.sort), tostring(state.filters.page),
-        tostring(state.preferences.selected_family),
-        tostring(state.preferences.selected_recipe),
+        tostring(state.create_family),
+        tostring(state.create_recipe),
         tostring(state.preferences.selected_quantity),
         tostring(state.offline), tostring(state.last_error),
     }
@@ -840,6 +878,10 @@ local function structural_sig()
     end
     for _, p in ipairs((cs and cs.printers) or {}) do
         parts[#parts + 1] = tostring(p.family_id) .. "=" .. tostring(p.status)
+    end
+    for _, fam in ipairs(FAMILIES) do
+        parts[#parts + 1] = "t" .. tostring(fam.id) .. "=" ..
+            tostring(state.task_collapsed[fam.id] == true)
     end
     parts[#parts + 1] = "e" .. tostring(cs and #cs.recent_errors or 0)
     parts[#parts + 1] = "i" .. tostring(state.inventory and state.inventory.revision or "-")
@@ -873,6 +915,7 @@ function nav_to(page, family_id)
     state.page_family = family_id
     state.detail_task_id = nil
     state.detail_task = nil
+    state.create_open = false
     state.filters.page = 1
     if page == "recipes" or page == "printer" then
         fetch_inventory()
@@ -893,6 +936,7 @@ function nav_back()
     end
     state.detail_task_id = nil
     state.detail_task = nil
+    state.create_open = false
     persist_preferences()
     state.ui_dirty = true
 end
@@ -949,7 +993,7 @@ end
 -- icon + truncated name + done/total. ~34 px tall, readable at 16-char names.
 -- Click opens the task detail overlay (no cancel on the bar itself).
 local function render_task_panel(s, x, y, w, h, t, prefix)
-    local is_queued = t.state == "queued" or t.state == "paused"
+    local is_queued = PREPRINT_STATES[t.state]
     el(s, {
         id = prefix .. "_bg",
         type = "button",
@@ -959,6 +1003,7 @@ local function render_task_panel(s, x, y, w, h, t, prefix)
         on_click = function()
             state.detail_task_id = t.task_id
             state.detail_task = t
+            state.create_open = false
             state.ui_dirty = true
         end,
     })
@@ -979,14 +1024,14 @@ local function render_task_panel(s, x, y, w, h, t, prefix)
     el(s, {
         id = prefix .. "_name",
         type = "label",
-        rect = { unit = "px", x = ix + 2, y = y + 2, w = w - (ix - x) - 46, h = 14 },
+        rect = { unit = "px", x = ix + 2, y = y + 2, w = w - (ix - x) - 66, h = 14 },
         props = { text = trunc(display_name(t.item), 16), z_index = 3 },
         style = { color = "#FFFFFF", font_size = 11 },
     })
     el(s, {
         id = prefix .. "_count",
         type = "label",
-        rect = { unit = "px", x = x + w - 46, y = y + h - 20, w = 44, h = 14 },
+        rect = { unit = "px", x = x + w - 66, y = y + h - 20, w = 64, h = 14 },
         props = { text = string.format("%d/%d", t.done_count or 0, t.count or 0), z_index = 3 },
         style = { color = "#CCE5FF", font_size = 11, align = "right" },
     })
@@ -1092,12 +1137,12 @@ local function render_main(s, width, height)
     -- Active (non-queued) tasks first, queued in task_order after.
     local ordered = {}
     for _, t in ipairs(live) do
-        if t.state ~= "queued" and t.state ~= "paused" then
+        if not PREPRINT_STATES[t.state] then
             ordered[#ordered + 1] = t
         end
     end
     for _, t in ipairs(live) do
-        if t.state == "queued" or t.state == "paused" then
+        if PREPRINT_STATES[t.state] then
             ordered[#ordered + 1] = t
         end
     end
@@ -1218,10 +1263,9 @@ local function source_label(src)
 end
 
 local function render_recipe_filters(s, x, y, w, locked_fam)
-    -- Two filter rows: the single row overran the surface width (controls to
-    -- the right of the source select were clipped). Row 1 carries family +
-    -- search + source; row 2 carries the buildable flag + sort.
-    local fx = x
+    -- Keep search on its own full-width row. The family, buildability, sort,
+    -- and source controls fit together on row 2.
+    local y2 = y + 28
     -- Printer family select (hidden when the list is locked to one family).
     if not locked_fam then
         local options = { "all printers" }
@@ -1237,7 +1281,7 @@ local function render_recipe_filters(s, x, y, w, locked_fam)
         el(s, {
             id = "f_family",
             type = "select",
-            rect = { unit = "px", x = fx, y = y, w = 120, h = 24 },
+            rect = { unit = "px", x = x, y = y2, w = 120, h = 24 },
             props = { options = options, selected = tostring(sel) },
             style = { bg = "#1E293B", text = "#E2E8F0", font_size = 11 },
             on_change = function(value)
@@ -1247,16 +1291,15 @@ local function render_recipe_filters(s, x, y, w, locked_fam)
                 state.ui_dirty = true
             end,
         })
-        fx = fx + 128
     end
     -- Name search (case-insensitive substring; fired on end-edit) with an
     -- explicit X clear -- an empty field is not always re-submittable.
     local src_w = 150
-    local search_w = math.max(80, w - (fx - x) - src_w - 8 - 26)
+    local search_w = math.max(80, w - 26)
     el(s, {
         id = "f_search",
         type = "textinput",
-        rect = { unit = "px", x = fx, y = y, w = search_w, h = 24 },
+        rect = { unit = "px", x = x, y = y, w = search_w, h = 24 },
         props = { value = state.filters.search, placeholder = "name search", title = "Search" },
         style = { bg = "#0F172A", text = "#E2E8F0", font_size = 11 },
         on_change = function(value)
@@ -1268,7 +1311,7 @@ local function render_recipe_filters(s, x, y, w, locked_fam)
     el(s, {
         id = "f_search_x",
         type = "button",
-        rect = { unit = "px", x = fx + search_w + 4, y = y, w = 22, h = 24 },
+        rect = { unit = "px", x = x + search_w + 4, y = y, w = 22, h = 24 },
         props = { text = "X" },
         style = { bg = "#334155", text = "#94A3B8", font_size = 11 },
         on_click = function()
@@ -1302,7 +1345,7 @@ local function render_recipe_filters(s, x, y, w, locked_fam)
         el(s, {
             id = "f_source",
             type = "select",
-            rect = { unit = "px", x = x + w - src_w, y = y, w = src_w, h = 24 },
+            rect = { unit = "px", x = x + w - src_w, y = y2, w = src_w, h = 24 },
             props = { options = options, selected = tostring(sel) },
             style = { bg = "#1E293B", text = "#E2E8F0", font_size = 11 },
             on_change = function(value)
@@ -1313,12 +1356,12 @@ local function render_recipe_filters(s, x, y, w, locked_fam)
             end,
         })
     end
-    -- Row 2: buildable-only checkbox + sort select.
-    local y2 = y + 28
+    -- Row 2: family, buildable-only, sort, and source filters.
+    local controls_x = x + (locked_fam and 0 or 128)
     el(s, {
         id = "f_buildable",
         type = "checkbox",
-        rect = { unit = "px", x = x, y = y2 + 2, w = 96, h = 20 },
+        rect = { unit = "px", x = controls_x, y = y2 + 2, w = 96, h = 20 },
         props = { text = "buildable", checked = state.filters.buildable_only and "true" or "false" },
         style = { bg = "#0F172A", text = "#E2E8F0", font_size = 11 },
         on_click = function()
@@ -1333,7 +1376,7 @@ local function render_recipe_filters(s, x, y, w, locked_fam)
         el(s, {
             id = "f_sort",
             type = "select",
-            rect = { unit = "px", x = x + 104, y = y2, w = 110, h = 24 },
+            rect = { unit = "px", x = controls_x + 104, y = y2, w = 110, h = 24 },
             props = { options = options, selected = tostring(sel) },
             style = { bg = "#1E293B", text = "#E2E8F0", font_size = 11 },
             on_change = function(value)
@@ -1351,24 +1394,31 @@ local function render_recipe_list(s, x, y, w, h, locked_fam)
     local list_y = y + 58
     local list_h = h - 58 - 26
     local row_h = 34
-    local page_size = math.max(1, math.floor(list_h / row_h))
+    local gap = 6
+    -- Two columns of half-width cards: icon + long name on top, source and
+    -- max-buildable on the bottom row. Reagents moved to the create overlay.
+    local card_w = math.floor((w - gap) / 2)
+    local page_size = math.max(2, 2 * math.floor(list_h / row_h))
     local rows = filtered_recipes()
     local pages = math.max(1, math.ceil(#rows / page_size))
     state.filters.page = clamp(state.filters.page, 1, pages)
     local first = (state.filters.page - 1) * page_size + 1
     local last = math.min(#rows, first + page_size - 1)
+    local name_chars = math.max(12, math.floor((card_w - 44) / 6.5))
 
     for i = first, last do
         local r = rows[i]
         local e = r.entry
-        local ry = list_y + (i - first) * row_h
+        local idx = i - first
+        local cx0 = x + (idx % 2) * (card_w + gap)
+        local ry = list_y + math.floor(idx / 2) * row_h
         local rid = "rr_" .. i
-        local selected = (state.preferences.selected_recipe == r.key and
-            state.preferences.selected_family == r.fam.name)
+        local selected = (state.create_recipe == r.key and
+            state.create_family == r.fam.name)
         el(s, {
             id = rid .. "_bg",
             type = "button",
-            rect = { unit = "px", x = x, y = ry, w = w, h = row_h - 2 },
+            rect = { unit = "px", x = cx0, y = ry, w = card_w, h = row_h - 2 },
             props = { text = "" },
             style = {
                 bg = e.valid == false and "#1A1A22" or
@@ -1376,11 +1426,14 @@ local function render_recipe_list(s, x, y, w, h, locked_fam)
                 text = "#FFFFFF",
             },
             on_click = function()
-                if e.valid == false then
+                if state.create_open or e.valid == false then
                     return
                 end
-                state.preferences.selected_recipe = r.key
-                state.preferences.selected_family = r.fam.name
+                state.create_family = r.fam.name
+                state.create_recipe = r.key
+                state.detail_task_id = nil
+                state.detail_task = nil
+                state.create_open = true
                 persist_preferences()
                 state.ui_dirty = true
             end,
@@ -1388,21 +1441,22 @@ local function render_recipe_list(s, x, y, w, h, locked_fam)
         el(s, {
             id = rid .. "_icon",
             type = "icon",
-            rect = { unit = "px", x = x + 4, y = ry + 3, w = 26, h = 26 },
+            rect = { unit = "px", x = cx0 + 4, y = ry + 3, w = 26, h = 26 },
             props = { icon_type = "prefab", name = r.key, z_index = 2 },
         })
         local name_color = e.valid == false and "#64748B" or "#FFFFFF"
         el(s, {
             id = rid .. "_name",
             type = "label",
-            rect = { unit = "px", x = x + 36, y = ry + 2, w = 150, h = 14 },
-            props = { text = trunc(e.display or display_name(r.key), 18), z_index = 2 },
+            rect = { unit = "px", x = cx0 + 36, y = ry + 2, w = card_w - 40, h = 14 },
+            props = { text = trunc(e.display or display_name(r.key), name_chars), z_index = 2 },
             style = { color = name_color, font_size = 12 },
         })
+        -- Bottom row: source left-aligned, max-buildable at the right edge.
         el(s, {
             id = rid .. "_src",
             type = "label",
-            rect = { unit = "px", x = x + 36, y = ry + 17, w = 150, h = 12 },
+            rect = { unit = "px", x = cx0 + 36, y = ry + 17, w = math.min(150, card_w - 130), h = 12 },
             props = { text = trunc(source_label((e.sources or {})[1] or "?"), 20), z_index = 2 },
             style = { color = "#94A3B8", font_size = 10 },
         })
@@ -1411,37 +1465,13 @@ local function render_recipe_list(s, x, y, w, h, locked_fam)
         el(s, {
             id = rid .. "_max",
             type = "label",
-            rect = { unit = "px", x = x + 190, y = ry + 8, w = 48, h = 16 },
-            props = { text = mb == nil and "--" or tostring(mb), z_index = 2 },
+            rect = { unit = "px", x = cx0 + card_w - 90, y = ry + 17, w = 86, h = 12 },
+            props = { text = "max " .. (mb == nil and "--" or tostring(mb)), z_index = 2 },
             style = {
                 color = (mb ~= nil and mb <= 0) and "#EF4444" or "#CCE5FF",
-                font_size = 12, align = "center",
+                font_size = 10, align = "right",
             },
         })
-        -- Reagent list (positive amounts only).
-        local rx = x + 246
-        for _, rr in ipairs(reagent_rows(e)) do
-            if rx + 96 < x + w then
-                local color = "#94A3B8"
-                if rr.status == "short" then
-                    color = "#EF4444"
-                elseif rr.status == "limit" then
-                    color = "#EAB308"
-                end
-                local text = rr.name .. " " .. tostring(rr.grams)
-                if rr.avail ~= nil then
-                    text = text .. "/" .. tostring(math.floor(rr.avail))
-                end
-                el(s, {
-                    id = rid .. "_rg" .. tostring(rr.hash or rr.name),
-                    type = "label",
-                    rect = { unit = "px", x = rx, y = ry + 8, w = 96, h = 16 },
-                    props = { text = trunc(text, 14), z_index = 2 },
-                    style = { color = color, font_size = 10 },
-                })
-                rx = rx + 98
-            end
-        end
     end
 
     if #rows == 0 then
@@ -1498,81 +1528,89 @@ local function render_recipe_list(s, x, y, w, h, locked_fam)
     })
 end
 
--- Bottom request bar for the selected recipe: qty input, two stepper rows,
--- MIN/MAX, estimated print-only time, CREATE TASK.
-local function render_request_bar(s, x, y, w, h)
-    local family = state.preferences.selected_family
-    local recipe = state.preferences.selected_recipe
+-- ================== Overlay: create task ==================
+
+-- Create-task overlay for the selected recipe (opened by clicking a recipe
+-- card). Left column: icon, name, family | source, and a bottom-anchored
+-- quantity selection -- max printable and estimated time on two rows, two +
+-- stepper rows over two - stepper rows (MAX/MIN spanning their pair), qty
+-- input, CREATE TASK. Right column (~40% of the card): EVERY reagent with the
+-- amount needed for the chosen quantity versus what storage reported stored
+-- -- red when stored cannot cover the request, yellow on the first
+-- constraint (the reagent that fixes max-buildable).
+local function render_create_overlay(s, width, height)
+    local family = state.create_family
+    local recipe = state.create_recipe
     local entry = (family and recipe) and
         catalog_entry(catalog_key(family), recipe) or nil
-
-    el(s, {
-        id = "req_frame",
-        type = "panel",
-        rect = { unit = "px", x = x, y = y, w = w, h = h },
-        style = { bg = "#0B1220" },
-    })
-
     if not entry then
-        el(s, {
-            id = "req_none",
-            type = "label",
-            rect = { unit = "px", x = x + 10, y = y + 10, w = 400, h = 16 },
-            props = { text = "select a recipe above" },
-            style = { color = "#64748B", font_size = 12 },
-        })
+        state.create_open = false
         return
     end
 
-    -- Row 1: icon + stacked info block (name / family / print-only time).
+    -- Dim background.
     el(s, {
-        id = "req_icon",
-        type = "icon",
-        rect = { unit = "px", x = x + 8, y = y + 8, w = 40, h = 40 },
-        props = { icon_type = "prefab", name = recipe },
+        id = "co_dim",
+        type = "panel",
+        rect = { unit = "px", x = 0, y = 0, w = width, h = height },
+        props = { z_index = 60 },
+        style = { bg = "#000000" },
     })
+    local cw = math.min(700, width - 24)
+    local ch = math.min(430, height - 24)
+    local cx = math.floor((width - cw) / 2)
+    local cy = math.floor((height - ch) / 2)
     el(s, {
-        id = "req_name",
-        type = "label",
-        rect = { unit = "px", x = x + 56, y = y + 14, w = w - 266, h = 24 },
-        props = { text = trunc(entry.display or display_name(recipe), 40), z_index = 2 },
-        style = { color = "#FFFFFF", font_size = 17 },
-    })
-    -- Right column: printer type + estimated print-only time.
-    local fam = FAMILY_BY_CTL[family]
-    el(s, {
-        id = "req_fam",
-        type = "label",
-        rect = { unit = "px", x = x + w - 202, y = y + 10, w = 194, h = 14 },
-        props = { text = fam and fam.label or tostring(family), z_index = 2 },
-        style = { color = "#94A3B8", font_size = 11, align = "right" },
-    })
-    local qty = clamp(math.floor(tonumber(state.preferences.selected_quantity) or 1), 1, 1000000)
-    local est = entry.time and (entry.time * qty * time_multiplier()) or nil
-    el(s, {
-        id = "req_eta",
-        type = "label",
-        rect = { unit = "px", x = x + w - 202, y = y + 28, w = 194, h = 13 },
-        props = { text = "print time: " .. fmt_time(est), z_index = 2 },
-        style = { color = "#CCE5FF", font_size = 11, align = "right" },
+        id = "co_card",
+        type = "panel",
+        rect = { unit = "px", x = cx, y = cy, w = cw, h = ch },
+        props = { z_index = 61 },
+        style = { bg = "#111827" },
     })
 
-    -- Rows 2+3: the qty input spans both rows on the left; the +/- steppers
-    -- split into a negative row over a positive row; CREATE fills the height
-    -- on the right. The stepper width is derived from CREATE's left edge so
-    -- the two can never overlap at any surface width.
-    local create_w = 110
-    local create_x = x + w - create_w - 8
+    -- LEFT column: icon / name / family+source / bottom-anchored quantity
+    -- block. The right column is ~40% of the card width so the reagent names
+    -- and numbers stay readable.
+    local rw = math.floor(cw * 0.4)
+    local lx, lw = cx + 14, cw - rw - 42
+    el(s, {
+        id = "co_icon",
+        type = "icon",
+        rect = { unit = "px", x = lx, y = cy + 14, w = 48, h = 48 },
+        props = { icon_type = "prefab", name = recipe, z_index = 62 },
+    })
+    el(s, {
+        id = "co_name",
+        type = "label",
+        rect = { unit = "px", x = lx + 58, y = cy + 16, w = lw - 58, h = 18 },
+        props = { text = trunc(entry.display or display_name(recipe), 32), z_index = 62 },
+        style = { color = "#FFFFFF", font_size = 14 },
+    })
+    local fam = FAMILY_BY_CTL[family]
+    el(s, {
+        id = "co_meta",
+        type = "label",
+        rect = { unit = "px", x = lx + 58, y = cy + 38, w = lw - 58, h = 13 },
+        props = {
+            text = trunc((fam and fam.label or tostring(family)) .. "  |  " ..
+                source_label((entry.sources or {})[1] or "?"), 42),
+            z_index = 62,
+        },
+        style = { color = "#94A3B8", font_size = 10 },
+    })
+
+    -- Bottom-anchored quantity block, top to bottom: max printable + est.
+    -- time rows, two + stepper rows (1/5/10, 25/50/100) with a two-row MAX,
+    -- two - stepper rows with a two-row MIN, qty input, CREATE TASK.
+    local qty = clamp(math.floor(tonumber(state.preferences.selected_quantity) or 1), 1, 1000000)
     local bh = 24
-    local bx0 = x + 8 + 62 + 6
-    local bw = math.max(26, math.min(52,
-        math.floor((create_x - 10 - bx0 - 6 * 4) / 7)))
+    local bw = math.floor((lw - 3 * 4) / 4) -- 3 steppers + 1 cap column
     local function stepper(id, label, delta, bx, by)
         el(s, {
             id = id,
             type = "button",
             rect = { unit = "px", x = bx, y = by, w = bw, h = bh },
-            props = { text = label },
+            props = { text = label, z_index = 62 },
             style = { bg = "#1E293B", text = "#93C5FD", font_size = 10 },
             on_click = function()
                 state.preferences.selected_quantity =
@@ -1586,17 +1624,76 @@ local function render_request_bar(s, x, y, w, h)
         el(s, {
             id = id,
             type = "button",
-            rect = { unit = "px", x = bx, y = by, w = bw, h = bh },
-            props = { text = label },
+            rect = { unit = "px", x = bx, y = by, w = bw, h = 2 * bh + 6 },
+            props = { text = label, z_index = 62 },
             style = { bg = "#334155", text = "#E2E8F0", font_size = 9 },
             on_click = handler,
         })
     end
+    local bottom = cy + ch - 14
+    local create_y = bottom - 30
+    local qty_y = create_y - 36
+    local my2 = qty_y - 8 - bh
+    local my1 = my2 - bh - 6
+    local py2 = my1 - 8 - bh
+    local py1 = py2 - bh - 6
+    local eta_y = py1 - 22
+    local maxb_y = eta_y - 18
+
+    local mb = max_buildable(entry)
     el(s, {
-        id = "req_qty",
+        id = "co_maxb",
+        type = "label",
+        rect = { unit = "px", x = lx, y = maxb_y, w = lw, h = 14 },
+        props = { text = "max printable: " .. (mb == nil and "--" or tostring(mb)), z_index = 62 },
+        style = {
+            color = (mb ~= nil and mb <= 0) and "#EF4444" or "#CCE5FF",
+            font_size = 11,
+        },
+    })
+    local est = entry.time and (entry.time * qty * time_multiplier()) or nil
+    el(s, {
+        id = "co_eta",
+        type = "label",
+        rect = { unit = "px", x = lx, y = eta_y, w = lw, h = 14 },
+        props = { text = "est. time: " .. fmt_time(est), z_index = 62 },
+        style = { color = "#CCE5FF", font_size = 11 },
+    })
+
+    local pos1 = { 1, 5, 10 }
+    local pos2 = { 25, 50, 100 }
+    local neg1 = { -1, -5, -10 }
+    local neg2 = { -25, -50, -100 }
+    for i, d in ipairs(pos1) do
+        stepper("co_p" .. tostring(d), "+" .. tostring(d), d, lx + (i - 1) * (bw + 4), py1)
+    end
+    for i, d in ipairs(pos2) do
+        stepper("co_p" .. tostring(d), "+" .. tostring(d), d, lx + (i - 1) * (bw + 4), py2)
+    end
+    cap_button("co_max", "MAX", lx + 3 * (bw + 4), py1, function()
+        local mb2 = max_buildable(entry)
+        state.preferences.selected_quantity =
+            clamp(mb2 or 1000000, 1, 1000000)
+        persist_preferences()
+        state.ui_dirty = true
+    end)
+    for i, d in ipairs(neg1) do
+        stepper("co_m" .. tostring(-d), tostring(d), d, lx + (i - 1) * (bw + 4), my1)
+    end
+    for i, d in ipairs(neg2) do
+        stepper("co_m" .. tostring(-d), tostring(d), d, lx + (i - 1) * (bw + 4), my2)
+    end
+    cap_button("co_min", "MIN", lx + 3 * (bw + 4), my1, function()
+        state.preferences.selected_quantity = 1
+        persist_preferences()
+        state.ui_dirty = true
+    end)
+
+    el(s, {
+        id = "co_qty",
         type = "textinput",
-        rect = { unit = "px", x = x + 8, y = y + 54, w = 62, h = 2 * bh + 6 },
-        props = { value = tostring(qty), title = "Quantity" },
+        rect = { unit = "px", x = lx, y = qty_y, w = lw, h = 30 },
+        props = { value = tostring(qty), title = "Quantity", z_index = 62 },
         style = { bg = "#0F172A", text = "#FFFFFF", font_size = 14 },
         on_change = function(value)
             local n = math.floor(tonumber(value) or 1)
@@ -1605,37 +1702,92 @@ local function render_request_bar(s, x, y, w, h)
             state.ui_dirty = true
         end,
     })
-    local by1, by2 = y + 54, y + 54 + bh + 6
-    local neg = { -1, -5, -10, -25, -50, -100 }
-    local pos = { 1, 5, 10, 25, 50, 100 }
-    for i, d in ipairs(neg) do
-        stepper("req_m" .. tostring(-d), tostring(d), d, bx0 + (i - 1) * (bw + 4), by1)
-    end
-    cap_button("req_min", "MIN", bx0 + 6 * (bw + 4), by1, function()
-        state.preferences.selected_quantity = 1
-        persist_preferences()
-        state.ui_dirty = true
-    end)
-    for i, d in ipairs(pos) do
-        stepper("req_p" .. tostring(d), "+" .. tostring(d), d, bx0 + (i - 1) * (bw + 4), by2)
-    end
-    cap_button("req_max", "MAX", bx0 + 6 * (bw + 4), by2, function()
-        local mb = max_buildable(entry)
-        state.preferences.selected_quantity =
-            clamp(mb or 1000000, 1, 1000000)
-        persist_preferences()
-        state.ui_dirty = true
-    end)
-
-    -- CREATE TASK spans the stepper rows on the right.
     el(s, {
-        id = "req_create",
+        id = "co_create",
         type = "button",
-        rect = { unit = "px", x = create_x, y = y + 54, w = create_w, h = 2 * bh + 6 },
-        props = { text = "CREATE TASK" },
+        rect = { unit = "px", x = lx, y = create_y, w = lw, h = 30 },
+        props = { text = "CREATE TASK", z_index = 62 },
         style = { bg = "#00994D", text = "#FFFFFF", font_size = 12 },
         on_click = function()
-            submit_request()
+            -- A synchronously refused submit keeps the overlay open so the
+            -- operator can fix the quantity; an issued request closes it and
+            -- any async error lands on the header error line.
+            if submit_request() then
+                state.create_open = false
+                state.ui_dirty = true
+            end
+        end,
+    })
+
+    -- RIGHT column: every reagent, needed (x qty) versus stored.
+    local rx = lx + lw + 14
+    rw = cx + cw - 14 - rx
+    el(s, {
+        id = "co_res_h",
+        type = "label",
+        rect = { unit = "px", x = rx, y = cy + 14, w = rw, h = 13 },
+        props = { text = "RESOURCES (needed / stored)", z_index = 62 },
+        style = { color = "#64748B", font_size = 10 },
+    })
+    local ry = cy + 32
+    local max_rows = math.max(1, math.floor((cy + ch - 54 - ry) / 16))
+    local rows = reagent_rows(entry, qty)
+    local shown = math.min(#rows, max_rows)
+    for i = 1, shown do
+        local rr = rows[i]
+        local color = "#94A3B8"
+        if rr.status == "short" then
+            color = "#EF4444"
+        elseif rr.status == "limit" then
+            color = "#EAB308"
+        end
+        el(s, {
+            id = "co_res_n" .. i,
+            type = "label",
+            rect = { unit = "px", x = rx, y = ry, w = rw - 96, h = 13 },
+            props = { text = trunc(rr.name, math.max(8, math.floor((rw - 100) / 6))), z_index = 62 },
+            style = { color = color, font_size = 11 },
+        })
+        el(s, {
+            id = "co_res_v" .. i,
+            type = "label",
+            rect = { unit = "px", x = rx + rw - 96, y = ry, w = 96, h = 13 },
+            props = {
+                text = tostring(rr.need) .. "/" ..
+                    (rr.avail == nil and "--" or tostring(math.floor(rr.avail))),
+                z_index = 62,
+            },
+            style = { color = color, font_size = 11, align = "right" },
+        })
+        ry = ry + 16
+    end
+    if #rows == 0 then
+        el(s, {
+            id = "co_res_none",
+            type = "label",
+            rect = { unit = "px", x = rx, y = ry, w = rw, h = 13 },
+            props = { text = "(no reagents)", z_index = 62 },
+            style = { color = "#475569", font_size = 11 },
+        })
+    elseif #rows > shown then
+        el(s, {
+            id = "co_res_more",
+            type = "label",
+            rect = { unit = "px", x = rx, y = ry, w = rw, h = 13 },
+            props = { text = "+" .. (#rows - shown) .. " more", z_index = 62 },
+            style = { color = "#64748B", font_size = 10 },
+        })
+    end
+
+    el(s, {
+        id = "co_close",
+        type = "button",
+        rect = { unit = "px", x = cx + cw - 122, y = cy + ch - 42, w = 110, h = 30 },
+        props = { text = "CLOSE", z_index = 62 },
+        style = { bg = "#334155", text = "#FFFFFF", font_size = 12 },
+        on_click = function()
+            state.create_open = false
+            state.ui_dirty = true
         end,
     })
 end
@@ -1643,9 +1795,7 @@ end
 -- ================== Page: recipes ==================
 
 local function render_recipes_page(s, width, height)
-    local list_h = height - 190
-    render_recipe_list(s, 12, 44, width - 24, list_h, nil)
-    render_request_bar(s, 12, height - 130, width - 24, 122)
+    render_recipe_list(s, 12, 44, width - 24, height - 52, nil)
 end
 
 -- ================== Page: printer ==================
@@ -1679,12 +1829,13 @@ local function render_printer_page(s, width, height, family_id)
         style = { color = STATUS_COLORS[status] or "#94A3B8", font_size = 11 },
     })
 
-    -- This family's task bar: click leads to the task page pre-filtered.
+    -- Printer identity occupies the top row; the family's tasks get a
+    -- separate full-width row underneath it.
     local tasks = live_tasks(family_id)
     el(s, {
         id = "pt_label",
         type = "button",
-        rect = { unit = "px", x = 340, y = 40, w = 180, h = 20 },
+        rect = { unit = "px", x = 12, y = 76, w = 180, h = 20 },
         props = { text = "TASKS (" .. #tasks .. ")" },
         style = { bg = "#0F172A", text = "#93C5FD", font_size = 11 },
         on_click = function()
@@ -1693,55 +1844,223 @@ local function render_printer_page(s, width, height, family_id)
         end,
     })
     if #tasks > 0 then
-        local max_panels = math.max(1, math.floor((width - 370 - 24) / 160))
-        render_task_strip(s, 340, 64, width - 370, 34, tasks, "pt", max_panels)
+        local task_w = width - 24
+        local max_panels = math.max(1, math.floor(task_w / 160))
+        render_task_strip(s, 12, 100, task_w, 34, tasks, "pt", max_panels)
     end
 
     -- Recipe list locked to this family (printer filter hidden).
     state.filters.family = fam.cat
-    local list_y = 112
-    local list_h = height - list_y - 150
-    render_recipe_list(s, 12, list_y, width - 24, list_h, fam)
-    render_request_bar(s, 12, height - 130, width - 24, 122)
+    local list_y = 142
+    render_recipe_list(s, 12, list_y, width - 24, height - list_y - 8, fam)
 end
 
 -- ================== Page: tasks ==================
 
 local function render_tasks_page(s, width, height)
-    local row_h = math.floor((height - 56) / #FAMILIES)
+    local family_options = { "All printers" }
+    local selected = 0
     for i, fam in ipairs(FAMILIES) do
-        local ry = 44 + (i - 1) * row_h
-        local dim = state.task_filter_family ~= nil and
-            state.task_filter_family ~= fam.id
-        el(s, {
-            id = "tq_" .. fam.id .. "_label",
-            type = "label",
-            rect = { unit = "px", x = 12, y = ry + 6, w = 104, h = 16 },
-            props = { text = fam.label },
-            style = { color = dim and "#475569" or "#E2E8F0", font_size = 12 },
-        })
-        local status = printer_status_of(fam.id)
-        el(s, {
-            id = "tq_" .. fam.id .. "_st",
-            type = "label",
-            rect = { unit = "px", x = 12, y = ry + 22, w = 104, h = 12 },
-            props = { text = string.gsub(status or "idle", "_", " ") },
-            style = { color = STATUS_COLORS[status] or "#94A3B8", font_size = 10 },
-        })
-        local tasks = live_tasks(fam.id)
-        if #tasks == 0 then
-            el(s, {
-                id = "tq_" .. fam.id .. "_empty",
-                type = "label",
-                rect = { unit = "px", x = 124, y = ry + 10, w = 120, h = 14 },
-                props = { text = "idle" },
-                style = { color = "#334155", font_size = 11 },
-            })
-        else
-            local max_panels = math.max(1, math.floor((width - 148) / 160))
-            render_task_strip(s, 124, ry, width - 148, math.min(34, row_h - 6),
-                tasks, "tq_" .. fam.id, max_panels)
+        family_options[#family_options + 1] = fam.label
+        if state.task_filter_family == fam.id then selected = i end
+    end
+    el(s, {
+        id = "tq_family",
+        type = "select",
+        rect = { unit = "px", x = 12, y = 38, w = math.min(190, width - 24), h = 26 },
+        props = { options = family_options, selected = tostring(selected) },
+        style = { bg = "#1E293B", text = "#E2E8F0", font_size = 11 },
+        on_change = function(index)
+            local fam = FAMILIES[tonumber(index) or 0]
+            state.task_filter_family = fam and fam.id or nil
+            state.ui_dirty = true
+        end,
+    })
+    el(s, {
+        id = "tq_search",
+        type = "textinput",
+        rect = { unit = "px", x = math.min(212, width - 12), y = 38,
+            w = math.max(0, width - 224), h = 26 },
+        props = { value = state.task_search, placeholder = "Search item..." },
+        style = { bg = "#0F172A", text = "#E2E8F0", placeholder_color = "#64748B",
+            font_size = 11 },
+        on_change = function(value)
+            state.task_search = tostring(value or "")
+            state.ui_dirty = true
+        end,
+    })
+
+    local list_y = 72
+    local list_h = math.max(1, height - list_y - 8)
+    local groups = {}
+    local query = string.lower(state.task_search or "")
+    local total_height = 8
+    for _, fam in ipairs(FAMILIES) do
+        if state.task_filter_family == nil or state.task_filter_family == fam.id then
+            local tasks = {}
+            for _, t in ipairs(live_tasks(fam.id)) do
+                local item = string.lower(tostring(t.item or ""))
+                local label = string.lower(display_name(t.item))
+                if query == "" or string.find(item, query, 1, true) or
+                    string.find(label, query, 1, true) then
+                    tasks[#tasks + 1] = t
+                end
+            end
+            local collapsed = state.task_collapsed[fam.id] == true
+            groups[#groups + 1] = {
+                family = fam,
+                tasks = tasks,
+                collapsed = collapsed,
+                status = printer_status_of(fam.id),
+            }
+            total_height = total_height + 30
+            if not collapsed then
+                total_height = total_height + math.max(#tasks, 1) * 40
+            end
         end
+    end
+    if #groups == 0 then
+        total_height = 40
+    end
+    local scroll = el(s, {
+        id = "tq_scroll",
+        type = "scrollview",
+        rect = { unit = "px", x = 12, y = list_y, w = width - 24, h = list_h },
+        props = { content_height = tostring(math.max(list_h, total_height)) },
+        style = { bg = "#0B1220", scrollbar_bg = "#111827", scrollbar_handle = "#475569" },
+    })
+    if not scroll then return end
+
+    local y = 4
+    local row_w = width - 48
+    for _, group in ipairs(groups) do
+        local fam = group.family
+        local status = group.status
+        el(scroll, {
+            id = "tq_" .. fam.id .. "_header",
+            type = "button",
+            rect = { unit = "px", x = 4, y = y, w = row_w, h = 26 },
+            props = {
+                text = string.format("%s %s (%d)  |  %s",
+                    group.collapsed and ">" or "v", fam.label, #group.tasks,
+                    string.gsub(status or "idle", "_", " ")),
+            },
+            style = { bg = "#1E293B", text = STATUS_COLORS[status] or "#E2E8F0",
+                font_size = 11 },
+            on_click = function()
+                state.task_collapsed[fam.id] = not group.collapsed
+                state.ui_dirty = true
+            end,
+        })
+        y = y + 30
+        if not group.collapsed then
+            if #group.tasks == 0 then
+                el(scroll, {
+                    id = "tq_" .. fam.id .. "_empty",
+                    type = "label",
+                    rect = { unit = "px", x = 14, y = y + 5, w = row_w - 20, h = 26 },
+                    props = { text = query == "" and "No queued tasks" or "No matching items" },
+                    style = { color = "#64748B", font_size = 11 },
+                })
+                y = y + 40
+            else
+                for i, t in ipairs(group.tasks) do
+                    local row_id = "tq_" .. fam.id .. "_task_" .. i
+                    local row_y = y
+                    el(scroll, {
+                        id = row_id,
+                        type = "button",
+                        rect = { unit = "px", x = 8, y = row_y, w = row_w - 8, h = 36 },
+                        props = { text = "" },
+                        style = { bg = i % 2 == 0 and "#172033" or "#111827" },
+                        on_click = function()
+                            state.detail_task_id = t.task_id
+                            state.detail_task = t
+                            state.ui_dirty = true
+                        end,
+                    })
+                    el(scroll, {
+                        id = row_id .. "_icon",
+                        type = "icon",
+                        rect = { unit = "px", x = 14, y = row_y + 5, w = 26, h = 26 },
+                        props = { icon_type = "prefab", name = tostring(t.item or "?"), z_index = 2 },
+                    })
+                    el(scroll, {
+                        id = row_id .. "_name",
+                        type = "label",
+                        rect = { unit = "px", x = 46, y = row_y + 3,
+                            w = math.max(80, row_w - 300), h = 15 },
+                        props = { text = trunc(display_name(t.item), 36), z_index = 2 },
+                        style = { color = "#FFFFFF", font_size = 11 },
+                    })
+                    el(scroll, {
+                        id = row_id .. "_state",
+                        type = "label",
+                        rect = { unit = "px", x = row_w - 244, y = row_y + 3,
+                            w = 92, h = 15 },
+                        props = { text = tostring(t.state or "?"), z_index = 2 },
+                        style = { color = "#94A3B8", font_size = 10 },
+                    })
+                    el(scroll, {
+                        id = row_id .. "_count",
+                        type = "label",
+                        rect = { unit = "px", x = row_w - 148, y = row_y + 3,
+                            w = 76, h = 15 },
+                        props = { text = string.format("%d/%d", t.done_count or 0, t.count or 0),
+                            z_index = 2 },
+                        style = { color = "#CCE5FF", font_size = 11, align = "right" },
+                    })
+                    dyn_register(row_id .. "_count", function(h)
+                        local cur = find_task(t.task_id) or t
+                        h:set_props({ text = string.format("%d/%d",
+                            cur.done_count or 0, cur.count or 0) })
+                    end)
+                    if REORDERABLE_STATES[t.state] then
+                        local function move_button(direction, label, bx, enabled)
+                            if not enabled then return end
+                            el(scroll, {
+                                id = row_id .. "_" .. direction,
+                                type = "button",
+                                rect = { unit = "px", x = bx, y = row_y + 3, w = 32, h = 28 },
+                                props = { text = label, z_index = 3 },
+                                style = { bg = "#334155", text = "#FFFFFF", font_size = 9 },
+                                on_click = function()
+                                    reorder_task(t.task_id, direction)
+                                end,
+                            })
+                        end
+                        local has_up, has_down = false, false
+                        for _, other in ipairs(live_tasks(fam.id)) do
+                            if other.task_id == t.task_id then
+                                break
+                            elseif REORDERABLE_STATES[other.state] then
+                                has_up = true
+                            end
+                        end
+                        local passed = false
+                        for _, other in ipairs(live_tasks(fam.id)) do
+                            if passed and REORDERABLE_STATES[other.state] then
+                                has_down = true
+                                break
+                            end
+                            if other.task_id == t.task_id then passed = true end
+                        end
+                        move_button("up", "UP", row_w - 66, has_up)
+                        move_button("down", "DN", row_w - 32, has_down)
+                    end
+                    y = y + 40
+                end
+            end
+        end
+    end
+    if #groups == 0 then
+        el(scroll, {
+            id = "tq_empty",
+            type = "label",
+            rect = { unit = "px", x = 12, y = 8, w = row_w - 16, h = 24 },
+            props = { text = "No matching printer types" },
+            style = { color = "#64748B", font_size = 11 },
+        })
     end
 end
 
@@ -1966,6 +2285,9 @@ function render_ui()
     end
     if state.detail_task_id then
         render_task_overlay(s, width, height)
+    end
+    if state.create_open then
+        render_create_overlay(s, width, height)
     end
     safe_call(function() s:commit() end)
     state.last_rendered_revision = state.last_state_revision

@@ -83,11 +83,9 @@ local INVENTORY_SEND_TIMEOUT = 5
 local EJECT_MAX_TICKS = 60
 local EJECT_MIN_TICKS = 10
 
--- Journaled persistence (ic.persist + util.json, mirroring StorageController):
--- the in-flight task ledger is journaled and checkpointed after every durable
--- mutation, so a chip that halts mid-tick recovers on boot without re-reserving
--- its resources.
-local JOURNAL_MAX = 128
+-- Durable persistence (ic.persist + util.json, mirroring StorageController):
+-- the live task ledger is checkpointed after every durable mutation, so a chip
+-- that halts mid-tick recovers on boot without re-reserving its resources.
 local ERRORS_MAX = 64
 -- ic.persist caps a single value at 8192 bytes by default (mod's "Lua Persist"
 -- MaxValueLength) but the WHOLE store gets MaxTotalBytes (32768): a snapshot
@@ -100,13 +98,10 @@ local ERRORS_MAX = 64
 local PERSIST_VALUE_MAX = 7800
 local PERSIST_MAX_CHUNKS = 4          -- 32768 total / 7800 per value -> 4
 local PERSIST_TOTAL_MAX = PERSIST_VALUE_MAX * PERSIST_MAX_CHUNKS
-local PERSIST_JOURNAL_KEEP = 16    -- newest journal entries retained per snapshot
 local PERSIST_TERMINAL_KEEP = 8        -- newest terminal tasks retained (idempotency)
 -- If a printer's Reagents read never reflects its loaded mass (unit/type
 -- mismatch), Activate would wait forever behind the prime check; after this
 -- many delivered ticks it fires anyway and logs the divergence.
-local ACTIVATE_FALLBACK_TICKS = 120
-
 local PERSISTENCE_KEY = "printer_controller_state"
 
 -- The six supported printer families, by structure prefab NAME. The numeric
@@ -163,9 +158,13 @@ local NAME_FEED = {
 local NAME_INGRESS = "Printers.Ingress"
 local NAME_CLASSIFIER = "Printers.OutputClassifier"
 
--- Task lifecycle states.
+-- Task lifecycle states. queued -> delivering (bus route armed, reagents in
+-- flight -- may overlap a predecessor's print) -> ready (load inside, waiting
+-- for earlier same-family tasks) -> active (printing) -> ...
 local ST = {
     QUEUED = "queued",
+    DELIVERING = "delivering",
+    READY = "ready",
     ACTIVE = "active",
     PAUSED = "paused",
     AWAITING_OUTPUT = "awaiting_output",
@@ -181,6 +180,10 @@ local ST = {
 local TERMINAL = {
     [ST.COMPLETED] = true, [ST.FAILED] = true,
     [ST.CANCELLED] = true, [ST.ABORTED] = true,
+}
+local REORDERABLE = {
+    [ST.QUEUED] = true, [ST.DELIVERING] = true, [ST.READY] = true,
+    [ST.ACTIVE] = true, [ST.PAUSED] = true,
 }
 
 -- Routing surface. The Printers.Feed.* devices are chute digital flip-flop
@@ -199,26 +202,29 @@ local FEED_THROUGH_MODE = 0
 
 -- Printers.Ingress / Printers.OutputClassifier are STANDARD sorters in Logic
 -- mode (Mode 2): the sorter holds its import item until a one-shot Output
--- write names a destination slot, then Output resets to -1. Output values
--- are slot indexes: 1 = Export (conn 2, "Chute Output"), 2 = Export2
--- (conn 0, "Chute Output 2"). Verify port orientation once; the plan's
--- drawing puts the bus on the Export2 side and the storage return on Export.
+-- write releases it onto a lane, then Output resets itself to -1. Valid
+-- values are the two LANES, NOT slot indexes: 0 = Straight -> Export slot,
+-- exits the port labeled "Chute Output" (conn 2); 1 = Side -> Export2 slot,
+-- exits "Chute Output 2" (conn 0). Verified live: reagents written Output=1
+-- landed on "Chute Output 2", and out-of-range Output=2 collapsed onto the
+-- same side lane -- which is why products and reagents used to exit one port.
 local SORTER_LOGIC_MODE = 2
 local SORTER_OUTPUT_HOLD = -1
-local INGRESS_OUT_FEED = 2       -- Export2 -> shared ingredient bus
-local INGRESS_OUT_RETURN = 1     -- Export -> storage input
--- Observed wiring: on the output classifier the legs are the reverse of the
--- ingress sorter's -- Export2 carries finished products to collection and
--- Export returns reagents/residue to storage.
-local CLASSIFIER_OUT_RETURN = 1  -- Export -> storage input
-local CLASSIFIER_OUT_PRODUCT = 2 -- Export2 -> passive product collection
+local SORTER_OUT_STRAIGHT = 0   -- lane 0 -> "Chute Output"  (conn 2)
+local SORTER_OUT_SIDE = 1       -- lane 1 -> "Chute Output 2" (conn 0)
+-- Ingress: bus on the side port, storage return straight (plan's drawing).
+local INGRESS_OUT_FEED = SORTER_OUT_SIDE       -- -> shared ingredient bus
+local INGRESS_OUT_RETURN = SORTER_OUT_STRAIGHT -- -> storage input
+-- Classifier: storage return on the side port (conn 0), products straight.
+local CLASSIFIER_OUT_RETURN = SORTER_OUT_SIDE     -- -> storage input
+local CLASSIFIER_OUT_PRODUCT = SORTER_OUT_STRAIGHT -- -> product collection
 
 -- Transfer lifecycle bounds: the armed route releases after the storage line
--- reports all sub-requests done AND the whole aggregate load is confirmed
--- inside the printer, plus a short settle window for trailing stacks; when
--- no counter can confirm the load, movement ceases and a grace window bounds
--- the hold, and a bounded timeout covers a lost delivery instead of wedging
--- the queue.
+-- reports all sub-requests done AND the ingress sorter has released every
+-- expected reagent quantity while the printer ImportCount covers the same
+-- number of stacks (ClearMemory resets rebase the count), plus a short settle
+-- window; when movement ceases a grace window bounds the hold, and a bounded
+-- timeout covers a lost delivery instead of wedging the queue.
 local TRANSFER_SETTLE_TICKS = 5
 local TRANSFER_MAX_TICKS = 240
 local IMPORT_GRACE_TICKS = 60
@@ -234,16 +240,13 @@ local state = {
     task_order = {},
     idempotency = {},             -- client_key -> task_id
     sequence = 0,
-    journal_seq = 0,
-    journal = {},
     tick = 0,
     errors = {},
-    residue = {},                  -- family_id -> {reagent_hash -> grams} (post-cancel, durable)
     ejecting = {},                 -- family_id -> start_tick (transient; re-derived on boot)
     feed_refs = {},                -- family_id -> {flip-flop ref_id, ...} (NAME_FEED devices)
     ingress_ref = nil,             -- Printers.Ingress sorter ref_id
     classifier_ref = nil,          -- Printers.OutputClassifier sorter ref_id
-    route = nil,                   -- armed transfer: {task_id, family_id, hashes, started, reagents_baseline, import_baseline, last_imports, saw_import, last_import, import_complete, settle, leak_logged}
+    route = nil,                   -- armed transfer: {task_id, family_id, hashes, expected, seen, seen_stacks, started, last_imports, import_received, saw_import, last_import, import_complete, settle, leak_logged, stall_logged}
     classifier_unknown = {},       -- hash -> true (diagnostic dedupe for held items)
     inventory_cache = nil,         -- last relayed {prefab_hash -> {quantity, available}}
     inventory_revision = nil,
@@ -423,7 +426,6 @@ local function reserve_batch(owner, reservation_id, recipe_cost, count)
         record = {
             owner = owner,
             reservation_id = reservation_id,
-            recipe_cost = deep_copy(recipe_cost),
             reserved = 0,
             delivered = 0,
             cancelled = false,
@@ -460,8 +462,9 @@ local function consume_batch(owner, reservation_id)
 end
 
 -- Release a reservation. The WHOLE reservation leaves the owner aggregate:
--- the undelivered share is freed and the delivered share moves to the residue
--- ledger (record_residue), so nothing stays double-counted in `reserved`.
+-- the undelivered share is freed and the delivered share stays physically
+-- inside the printer (returned by ejection), so nothing stays double-counted
+-- in `reserved`.
 -- Returns the undelivered (freed) share for reporting.
 local function release_batch(owner, reservation_id)
     local key = reservation_key(owner, reservation_id)
@@ -531,12 +534,12 @@ local function aggregate_cost_vector(cost, count)
     return agg
 end
 
--- ============================ Durable journal + checkpoint ============================
+-- ============================ Durable snapshot + checkpoint ============================
 -- ic.persist is a string-valued store; util.json encodes the durable snapshot,
--- exactly as StorageController persists its ledger. journal_append is called
--- after every durable mutation; checkpoint() writes the snapshot. On boot
--- restore_state() reloads it, so a chip that halts mid-tick resumes in place
--- and in-flight tasks are NOT re-reserved.
+-- exactly as StorageController persists its ledger. checkpoint() writes the
+-- snapshot after every durable mutation. On boot restore_state() reloads it,
+-- so a chip that halts mid-tick resumes in place and in-flight tasks are NOT
+-- re-reserved.
 local function has_persist()
     return type(ic) == "table" and type(ic.persist) == "table" and
         type(ic.persist.set) == "function" and type(ic.persist.get) == "function" and
@@ -548,53 +551,24 @@ local function durable_snapshot()
     return {
         controller_schema_version = CONTROLLER_SCHEMA_VERSION,
         sequence = state.sequence,
-        journal_seq = state.journal_seq,
         task_order = deep_copy(state.task_order),
         tasks = deep_copy(state.tasks),
         reservation_ledger = deep_copy(state.reserved_ledger),
         reserved = deep_copy(state.reserved),
         idempotency = deep_copy(state.idempotency),
         active_task_by_printer = deep_copy(state.active_task_by_printer),
-        residue = deep_copy(state.residue),
-        journal = deep_copy(state.journal),
         saved_tick = state.tick,
     }
 end
 
--- Encode the durable snapshot, shrinking it in stages only once it outgrows
--- the WHOLE chunked persist budget: first the audit journal tail (recovery
--- never replays it), then the journal entirely, then the oldest terminal
--- history (whose idempotency keys drop with them). Live tasks, ledgers,
--- residue and the surviving idempotent keys always persist. Returns
--- (encoded, degraded_tag).
+-- Encode the durable snapshot. Only what a restart needs survives: every live
+-- task plus the newest PERSIST_TERMINAL_KEEP terminal entries (whose
+-- idempotency keys dedup retried submissions) -- older terminal history is
+-- dropped unconditionally rather than once the budget is already blown.
+-- Live tasks, ledgers and the surviving idempotency keys always
+-- persist. Returns (encoded, nil) or (nil, reason).
 local function encode_snapshot()
     local snap = durable_snapshot()
-    local encoded = safe_call(util.json.encode, snap)
-    if type(encoded) ~= "string" then
-        return nil, encoded
-    end
-    if #encoded <= PERSIST_TOTAL_MAX then
-        return encoded, nil
-    end
-    local j = snap.journal or {}
-    if #j > PERSIST_JOURNAL_KEEP then
-        local tail = {}
-        for i = #j - PERSIST_JOURNAL_KEEP + 1, #j do
-            tail[#tail + 1] = j[i]
-        end
-        snap.journal = tail
-        encoded = safe_call(util.json.encode, snap)
-        if #encoded <= PERSIST_TOTAL_MAX then
-            return encoded, "journal_trimmed"
-        end
-    end
-    snap.journal = {}
-    encoded = safe_call(util.json.encode, snap)
-    if #encoded <= PERSIST_TOTAL_MAX then
-        return encoded, "journal_dropped"
-    end
-    -- Keep every live task plus the newest PERSIST_TERMINAL_KEEP terminal
-    -- entries (walk task_order back-to-front so the newest survive).
     local keep, order, terminals = {}, {}, 0
     for i = #snap.task_order, 1, -1 do
         local tid = snap.task_order[i]
@@ -624,9 +598,12 @@ local function encode_snapshot()
             snap.idempotency[key] = nil
         end
     end
-    encoded = safe_call(util.json.encode, snap)
+    local encoded = safe_call(util.json.encode, snap)
+    if type(encoded) ~= "string" then
+        return nil, encoded
+    end
     if #encoded <= PERSIST_TOTAL_MAX then
-        return encoded, "history_trimmed"
+        return encoded, nil
     end
     return nil, "persist_oversize_" .. tostring(#encoded)
 end
@@ -639,22 +616,14 @@ end
 
 local function checkpoint()
     if not has_persist() then
-        -- In-memory journal was already advanced; nothing durable to persist
-        -- without the engine's persistent store + json codec present.
+        -- Nothing durable to persist without the engine's persistent store +
+        -- json codec present.
         return true
     end
-    local encoded, degraded = encode_snapshot()
+    local encoded, encode_err = encode_snapshot()
     if encoded == nil then
-        add_error("persistence_encode_error", degraded)
+        add_error("persistence_encode_error", encode_err)
         return false
-    end
-    if degraded ~= state.persist_degraded then
-        state.persist_degraded = degraded
-        if degraded then
-            add_error("persist_degraded",
-                "durable snapshot trimmed (" .. degraded .. ") to fit " ..
-                tostring(PERSIST_TOTAL_MAX) .. "B persist budget")
-        end
     end
     -- persist.set returns true on success; a rejected value (over the byte
     -- limit) returns false/nil rather than throwing, so check the result.
@@ -693,12 +662,6 @@ local function checkpoint()
         return wrote
     end
     local chunks = math.ceil(#encoded / PERSIST_VALUE_MAX)
-    if chunks > PERSIST_MAX_CHUNKS then
-        add_error("persist_oversize",
-            "snapshot needs " .. chunks .. " chunks (" ..
-            tostring(#encoded) .. "B) over " .. PERSIST_MAX_CHUNKS .. " max")
-        return false
-    end
     for i = 1, chunks do
         local piece = encoded:sub(
             (i - 1) * PERSIST_VALUE_MAX + 1, i * PERSIST_VALUE_MAX)
@@ -713,41 +676,6 @@ local function checkpoint()
         return false
     end
     return persist_write(PERSISTENCE_KEY, manifest)
-end
-
-local function journal_append(op, task_id, extra)
-    state.journal_seq = state.journal_seq + 1
-    local entry = {
-        seq = state.journal_seq,
-        op = op,
-        task_id = task_id,
-        tick = state.tick,
-        updated_tick = now(),
-    }
-    if type(extra) == "table" then
-        for k, v in pairs(extra) do
-            entry[k] = v
-        end
-    end
-    state.journal[#state.journal + 1] = entry
-    -- Recovery-point marker: this flush captures the journal through the
-    -- sequence just written. Appended directly (not re-entrantly through
-    -- journal_append) so the marker is not itself re-persisted within the same
-    -- flush -- it becomes the recovery point the NEXT checkpoint snapshots.
-    local capture_seq = state.journal_seq
-    state.journal_seq = state.journal_seq + 1
-    state.journal[#state.journal + 1] = {
-        seq = state.journal_seq,
-        op = "checkpoint",
-        task_id = task_id,
-        tick = state.tick,
-        updated_tick = now(),
-        journal_seq = capture_seq,
-    }
-    while #state.journal > JOURNAL_MAX do
-        table.remove(state.journal, 1)
-    end
-    checkpoint()
 end
 
 local function restore_state()
@@ -791,11 +719,6 @@ local function restore_state()
     -- Rebuild the recoverable core in place. The reservation ledger is
     -- restored as-is, so an in-flight task's resources are NOT reserved again.
     state.sequence = tonumber(saved.sequence) or 0
-    state.journal_seq = tonumber(saved.journal_seq) or 0
-    state.journal = {}
-    for _, entry in ipairs(saved.journal or {}) do
-        state.journal[#state.journal + 1] = entry
-    end
     state.active_task_by_printer = {}
     for ref, tid in pairs(saved.active_task_by_printer or {}) do
         -- Printer ref ids are numbers; JSON stringified them on the way in.
@@ -814,7 +737,6 @@ local function restore_state()
             -- lookups keep working on the recovered chip.
             task.cost_vector = renumber_keys(task.cost_vector)
             task.reagent_labels = renumber_keys(task.reagent_labels)
-            task.delivered_reagents = renumber_keys(task.delivered_reagents)
             task.printer_ref = tonumber(task.printer_ref) or task.printer_ref
             state.tasks[tid] = task
             state.task_order[#state.task_order + 1] = tid
@@ -831,7 +753,6 @@ local function restore_state()
     state.reserved_ledger = {}
     for key, rec in pairs(saved.reservation_ledger or {}) do
         if type(rec) == "table" then
-            rec.recipe_cost = renumber_keys(rec.recipe_cost)
             state.reserved_ledger[key] = rec
         end
     end
@@ -861,34 +782,21 @@ local function restore_state()
     for client_key, tid in pairs(saved.idempotency or {}) do
         state.idempotency[client_key] = tid
     end
-    state.residue = {}
-    for family_id, amounts in pairs(saved.residue or {}) do
-        if type(amounts) == "table" then
-            -- JSON round-trips may stringify keys; normalize both levels.
-            local bucket = {}
-            state.residue[tonumber(family_id) or family_id] = bucket
-            for prefab_hash, grams in pairs(amounts) do
-                if type(grams) == "number" and grams > 0 then
-                    bucket[tonumber(prefab_hash) or prefab_hash] = grams
-                end
-            end
-        end
-    end
     print("PrinterController: restored state, tasks=" .. tostring(#state.task_order) ..
-        " journal=" .. tostring(#state.journal) .. " seq=" .. tostring(state.sequence))
+        " seq=" .. tostring(state.sequence))
     return true, "restored_" .. tostring(#state.task_order) .. "_tasks"
 end
 
 -- ============================ Storage line request (reached = aggregated, one per reagent hash) ============================
--- When a task is REACHED (pulled from the queue to active) the controller -- not
+-- When a task leaves the queue (bus route armed) the controller -- not
 -- the console -- computes the AGGREGATED quantity (per-item x count) and requests
 -- it from the storage line. The storage request contract is a single
 -- prefab_hash + integer quantity, so a multi-reagent task fans out to ONE request
 -- per reagent hash (quantity = ceil(aggregate grams); 1 g == 1 item). Per-reagent
 -- idempotency (record.storage_requested, keyed by prefab_hash) guards re-issue on
 -- the same tick / recovery. Failures are logged (controlled) and swallowed so the
--- chip never aborts. Defined after the journal + restore section so journal_append
--- / has_persist are captured as upvalues.
+-- chip never aborts. Defined after the persistence + restore section so
+-- checkpoint / has_persist are captured as upvalues.
 local function request_storage_reservation(task)
     local key = reservation_key(task.owner, task.reservation_id)
     local record = state.reserved_ledger[key]
@@ -899,9 +807,6 @@ local function request_storage_reservation(task)
     end
     record.storage_results = record.storage_results or {}
     record.storage_requested = record.storage_requested or {}
-    -- Per-reagent delivered grams, for the cancel-time residue computation.
-    task.delivered_reagents = task.delivered_reagents or {}
-
     -- Fan the multi-reagent aggregate out into ONE storage.request per reagent
     -- hash: the storage request contract is a single prefab_hash + integer
     -- quantity, so a multi-reagent task is split by reagent. The controller
@@ -924,7 +829,9 @@ local function request_storage_reservation(task)
                 response.ok ~= false
             if live_record then
                 live_record.storage_results = live_record.storage_results or {}
-                live_record.storage_results[sub_key] = response or false
+                -- Only answered/unanswered matters (restore re-arms anything
+                -- still nil/false); the response body itself is never read.
+                live_record.storage_results[sub_key] = accepted
                 live_record.storage_pending =
                     math.max(0, (live_record.storage_pending or 0) - 1)
                 if accepted then
@@ -934,24 +841,6 @@ local function request_storage_reservation(task)
                 else
                     live_record.storage_failed = true
                 end
-            end
-            if accepted and live_task then
-                live_task.delivered_reagents = live_task.delivered_reagents or {}
-                live_task.delivered_reagents[prefab_hash] =
-                    (live_task.delivered_reagents[prefab_hash] or 0) + quantity
-            end
-            -- A response landing after the reservation was released (cancel /
-            -- fail) cannot update the record; the grams it covers are still
-            -- physically owed to the residue ledger so the ejection pass
-            -- returns them instead of losing them inside the printer.
-            if accepted and not live_record and live_task and
-                live_task.state ~= ST.COMPLETED then
-                local bucket = state.residue[family_id]
-                if not bucket then
-                    bucket = {}
-                    state.residue[family_id] = bucket
-                end
-                bucket[prefab_hash] = (bucket[prefab_hash] or 0) + quantity
             end
             if not accepted then
                 if ok then
@@ -970,10 +859,14 @@ local function request_storage_reservation(task)
             if live_record and (live_record.storage_pending or 0) <= 0 then
                 live_record.storage_state =
                     live_record.storage_failed and "failed" or "ok"
-                if live_task and live_task.state == ST.ACTIVE then
+                if live_task and not TERMINAL[live_task.state] then
                     live_task.resources_state =
                         live_record.storage_failed and "failed" or "delivered"
                     state.sequence = state.sequence + 1
+                    if not live_record.storage_failed then
+                        print("PrinterController: task " .. tostring(task_id) ..
+                            " resources delivered")
+                    end
                 end
             end
         end
@@ -990,14 +883,10 @@ local function request_storage_reservation(task)
             if quantity < 1 then
                 quantity = 1
             end
-            -- Journal the intent durably BEFORE the external send (crash model:
-            -- guarded I/O + pre-send flush), so a halt between "reached" and
+            -- Flush durably BEFORE the external send (crash model: guarded
+            -- I/O + pre-send flush), so a halt between "reached" and
             -- "delivered" recovers the request without re-aggregating.
-            journal_append("storage_request", task.task_id, {
-                reservation_id = task.reservation_id,
-                prefab_hash = prefab_hash,
-                quantity = quantity,
-            })
+            checkpoint()
             local payload = {
                 api_version = STORAGE_API_VERSION, -- storage's wire protocol, not ours
                 client_request_id = sub_key,
@@ -1027,6 +916,11 @@ local function request_storage_reservation(task)
         end
     end
     record.storage_sent = (record.storage_sent or 0) + sent
+    if sent > 0 then
+        print("PrinterController: task " .. tostring(task_id) ..
+            " requested " .. tostring(sent) .. " storage request(s), " ..
+            tostring(record.reserved or 0) .. "g total")
+    end
     -- While responses are outstanding the tile reads waiting_resources; the
     -- last response finalizes it to delivered/failed.
     if (record.storage_pending or 0) > 0 then
@@ -1098,6 +992,29 @@ local function safe_hash(name)
     return h, nil
 end
 
+local function record_route_imports(route, imports)
+    if type(imports) ~= "number" then
+        return
+    end
+    local previous = route.last_imports
+    if type(previous) == "number" then
+        local delta = imports >= previous and imports - previous or imports
+        route.import_received = (route.import_received or 0) + delta
+        if delta > 0 then
+            route.saw_import = true
+            route.last_import = state.tick
+        end
+    end
+    route.last_imports = imports
+end
+
+local function preserve_route_imports(task, printer_ref)
+    local route = state.route
+    if route and route.family_id == task.family_id then
+        record_route_imports(route, safe_read(printer_ref, LT.ImportCount))
+    end
+end
+
 -- Actuation: the real printer drive is LogicType writes, not a memory program.
 -- RecipeHash selects the product (the task's `item` is a prefab NAME; the
 -- console already validated it resolves), Activate starts continuous
@@ -1127,6 +1044,7 @@ local function start_print(printer_ref, printer, task)
     -- count foreign exports as this job's progress.
     if task.export_baseline == nil then
         if not task.export_clear_sent then
+            preserve_route_imports(task, printer_ref)
             safe_write(printer_ref, LT.ClearMemory, 1)
             task.export_clear_sent = true
             -- Claim the printer as soon as its counter is cleared: the reset
@@ -1150,6 +1068,7 @@ local function start_print(printer_ref, printer, task)
             return nil, "export_counter_unavailable"
         end
         if baseline ~= 0 then
+            preserve_route_imports(task, printer_ref)
             safe_write(printer_ref, LT.ClearMemory, 1)
             return nil, "export_counter_unavailable"
         end
@@ -1261,12 +1180,13 @@ local function transition(task, next_state, error_code)
             safe_write(task.printer_ref, LT.ClearMemory, 1)
         end
     end
-    -- Journal + flush FIRST so the recovery point is durable before any external
+    print("PrinterController: task " .. tostring(task.task_id) .. ": " ..
+        tostring(old_state) .. " -> " .. tostring(next_state) ..
+        (error_code and (" (" .. tostring(error_code) .. ")") or ""))
+    -- Flush FIRST so the recovery point is durable before any external
     -- send. A publish failure is logged (controlled) and never loses the
-    -- transition: journal_append checkpoints the ledger so a halted chip recovers.
-    journal_append("transition", task.task_id, {
-        from = old_state, to = next_state, error_code = error_code,
-    })
+    -- transition: checkpoint persists the ledger so a halted chip recovers.
+    checkpoint()
     -- External send, guarded: a publish failure is captured and logged
     -- (controlled), and a pcall failure cannot lose the transition above it.
     local ok, err = pcall(ic.net.publish, "printers/v1/task/" .. task.task_id, task)
@@ -1376,11 +1296,9 @@ local function printers_request(payload, sender)
     state.tasks[task_id] = task
     state.task_order[#state.task_order + 1] = task_id
     state.idempotency[client_key] = task_id
-    journal_append("task_created", task_id, {
-        owner = owner, client_key = client_key, reservation_id = reservation_id,
-        family_id = family_id, item = payload.item, count = task.count,
-        cost_total = task.cost_total,
-    })
+    print("PrinterController: queued " .. tostring(task_id) .. " (" ..
+        tostring(payload.item) .. " x" .. tostring(task.count) ..
+        ", family " .. tostring(task.family_name) .. ")")
     transition(task, ST.QUEUED)
     checkpoint()
     return {
@@ -1393,45 +1311,10 @@ local function printers_request(payload, sender)
     }
 end
 
--- Merge a cancelled task's delivered-but-unconsumed reagent grams into the
--- durable residue ledger for its family; the ejection pass returns them to
--- storage once the family's queue has fully drained.
-local function record_residue(task)
-    local delivered = task.delivered_reagents
-    if type(delivered) ~= "table" then
-        return
-    end
-    local per_item = task.cost_vector or {}
-    local done = task.done_count or 0
-    local amounts
-    for prefab_hash, grams in pairs(delivered) do
-        local consumed = (per_item[prefab_hash] or 0) * done
-        local leftover = grams - consumed
-        if leftover > 0 then
-            amounts = amounts or {}
-            amounts[prefab_hash] = (amounts[prefab_hash] or 0) + leftover
-        end
-    end
-    if not amounts then
-        return
-    end
-    local family = task.family_id or FAMILY_ID[task.family_name] or 1
-    local bucket = state.residue[family]
-    if not bucket then
-        bucket = {}
-        state.residue[family] = bucket
-    end
-    for prefab_hash, grams in pairs(amounts) do
-        bucket[prefab_hash] = (bucket[prefab_hash] or 0) + grams
-    end
-    journal_append("residue", task.task_id, {
-        family_id = family, reagents = amounts,
-    })
-end
-
 -- Defined with the routing block below; a cancel needs it synchronously so
 -- the armed bus route drops before the ejection pass can open the printer.
 local route_release
+local pause_active_task
 
 local function printers_cancel(payload, sender)
     if type(payload) ~= "table" or payload.api_version ~= API_VERSION then
@@ -1453,16 +1336,15 @@ local function printers_cancel(payload, sender)
         }
     end
     if task.state ~= ST.QUEUED and task.state ~= ST.PAUSED and
+        task.state ~= ST.DELIVERING and task.state ~= ST.READY and
         task.state ~= ST.ACTIVE and task.state ~= ST.AWAITING_OUTPUT then
         return response_error("not_cancellable")
     end
-    -- Stop the machine first if it is mid-run; leftovers are returned by the
-    -- ejection pass once the family queue is drained.
-    if task.state == ST.ACTIVE or task.state == ST.AWAITING_OUTPUT then
-        if task.printer_ref then
-            stop_print(task.printer_ref)
-        end
-        record_residue(task)
+    -- Stop the machine first if this task owns it; whatever is physically
+    -- inside is returned by the ejection pass once the family goes idle.
+    if task.printer_ref and
+        state.active_task_by_printer[task.printer_ref] == task.task_id then
+        stop_print(task.printer_ref)
     end
     -- A cancelled task may still own the armed bus route: release it now so
     -- its in-flight arrivals bounce to the storage return instead of
@@ -1482,6 +1364,75 @@ local function printers_cancel(payload, sender)
     }
 end
 
+local function printers_reorder(payload, sender)
+    if type(payload) ~= "table" or payload.api_version ~= API_VERSION or
+        (payload.direction ~= "up" and payload.direction ~= "down") then
+        return response_error("invalid_request")
+    end
+    local task, err = lookup_task(payload.task_id)
+    if not task then
+        return response_error(err or "unknown_request")
+    end
+    if not REORDERABLE[task.state] then
+        return response_error("not_reorderable")
+    end
+
+    local task_index
+    for index, task_id in ipairs(state.task_order) do
+        if task_id == task.task_id then
+            task_index = index
+            break
+        end
+    end
+    if not task_index then
+        return response_error("unknown_request")
+    end
+
+    local step = payload.direction == "up" and -1 or 1
+    local neighbor_index
+    local index = task_index + step
+    while index >= 1 and index <= #state.task_order do
+        local neighbor = state.tasks[state.task_order[index]]
+        if neighbor and neighbor.family_id == task.family_id and
+            REORDERABLE[neighbor.state] then
+            neighbor_index = index
+            break
+        end
+        index = index + step
+    end
+    if not neighbor_index then
+        return response_error("queue_boundary")
+    end
+
+    state.task_order[task_index], state.task_order[neighbor_index] =
+        state.task_order[neighbor_index], state.task_order[task_index]
+    local printer_ref = state.printer_by_name[task.family_id]
+    local active_id = printer_ref and state.active_task_by_printer[printer_ref]
+    local active = active_id and state.tasks[active_id]
+    if active then
+        local next_task
+        for _, task_id in ipairs(state.task_order) do
+            local candidate = state.tasks[task_id]
+            if candidate and candidate.family_id == active.family_id and
+                not TERMINAL[candidate.state] then
+                next_task = candidate
+                break
+            end
+        end
+        if next_task ~= active then
+            pause_active_task(active)
+        end
+    end
+    state.sequence = state.sequence + 1
+    checkpoint()
+    return {
+        api_version = API_VERSION,
+        ok = true,
+        task_id = task.task_id,
+        direction = payload.direction,
+    }
+end
+
 -- Per-family printer status for the console's status-colored tiles. Computed
 -- here so every console sees the same truth: absent -> no discovered printer;
 -- ejecting -> residue return in progress; waiting_resources -> its reached
@@ -1498,12 +1449,19 @@ local function printer_status(family_id)
     end
     local task_id = state.active_task_by_printer[ref]
     local task = task_id and state.tasks[task_id]
-    if task and task.state ~= ST.CANCELLED and task.state ~= ST.COMPLETED and
-        task.state ~= ST.FAILED and task.state ~= ST.ABORTED then
+    if task and not TERMINAL[task.state] then
         if task.activated then
             return "printing", task_id
         end
         return "waiting_resources", task_id
+    end
+    -- No task owns the printer: a prefetch already in flight counts as
+    -- waiting_resources so the tile isn't "idle" while reagents fly.
+    for _, tid in ipairs(state.task_order) do
+        local t = state.tasks[tid]
+        if t and t.family_id == family_id and t.state == ST.DELIVERING then
+            return "waiting_resources", tid
+        end
     end
     return "idle", nil
 end
@@ -1651,29 +1609,30 @@ end
 local function register_api()
     ic.net.register("printers.request", guarded("printers.request", printers_request))
     ic.net.register("printers.cancel", guarded("printers.cancel", printers_cancel))
+    ic.net.register("printers.reorder", guarded("printers.reorder", printers_reorder))
     ic.net.register("printers.get_state", guarded("printers.get_state", printers_get_state))
     ic.net.register("printers.get_inventory", guarded("printers.get_inventory", printers_get_inventory))
 end
 
 -- Durable persistence is journal-based and lives in the "Durable journal +
 -- checkpoint" section above (has_persist / durable_snapshot / checkpoint /
--- journal_append / restore_state), mirroring StorageController's ic.persist +
+-- checkpoint / restore_state), mirroring StorageController's ic.persist +
 -- util.json string ledger. trim_history bounds the in-memory task ledger.
 local function trim_history()
     while #state.task_order > MAX_TASK_HISTORY do
-        local task_id = table.remove(state.task_order, 1)
+        local task_id = state.task_order[1]
         local task = state.tasks[task_id]
-        if task and task.state ~= ST.QUEUED and task.state ~= ST.ACTIVE and
-            task.state ~= ST.AWAITING_OUTPUT then
-            state.tasks[task_id] = nil
-            for client_key, existing in pairs(state.idempotency) do
-                if existing == task_id then
-                    state.idempotency[client_key] = nil
-                end
-            end
-        else
-            state.task_order[#state.task_order + 1] = task_id
+        -- Peek, don't remove: a live task at the head keeps its FIFO slot
+        -- (the old remove+reappend silently moved it behind newer tasks).
+        if not task or not TERMINAL[task.state] then
             break
+        end
+        table.remove(state.task_order, 1)
+        state.tasks[task_id] = nil
+        for client_key, existing in pairs(state.idempotency) do
+            if existing == task_id then
+                state.idempotency[client_key] = nil
+            end
         end
     end
 end
@@ -1757,35 +1716,43 @@ local function program_route(target_family)
     end
 end
 
--- Arm a transfer for a task. The route's expected-hash set covers both
--- numeric (hash-keyed) and name-keyed cost vectors so the ingress sorter can
--- tell expected arrivals from strays.
+-- Arm a transfer for a task. The route meters two things: `expected`/`seen`
+-- prove WHAT the ingress sorter released to the bus (per-reagent item
+-- quantities), while the printer's ImportCount delta proves THAT those stacks
+-- were actually imported. Both key types are accepted so a name-keyed or
+-- hash-keyed request validates; names resolve through hash() for the sorter.
 local function route_open(task)
     local hashes = {}
-    for key in pairs(task.cost_vector or {}) do
-        if type(key) == "number" then
-            hashes[key] = true
-        elseif type(key) == "string" then
-            local h = safe_hash(key)
-            if h then
-                hashes[h] = true
+    local expected = {}
+    local count = task.count or 1
+    for key, amount in pairs(task.cost_vector or {}) do
+        local h = type(key) == "number" and key or safe_hash(key)
+        if h then
+            hashes[h] = true
+            if type(amount) == "number" and amount > 0 then
+                local qty = math.ceil(amount * count)
+                if qty < 1 then
+                    qty = 1
+                end
+                expected[h] = (expected[h] or 0) + qty
             end
         end
     end
-    -- The pre-delivery reagent mass is captured so residue left inside the
-    -- machine cannot masquerade as the incoming load; the import counter is
-    -- captured too, but it only becomes meaningful after the start_print
-    -- clear restarts it (a read BELOW this baseline is that reset, so the
-    -- route rebases rather than comparing against the dead lifetime tally).
+    -- The import counter is captured so only stacks imported AFTER the route
+    -- arms count toward this delivery; a later read BELOW this baseline is a
+    -- ClearMemory reset, so the route rebases rather than comparing against
+    -- the dead lifetime tally.
     local pref = task.printer_ref or state.printer_by_name[task.family_id]
     state.route = {
         task_id = task.task_id,
         family_id = task.family_id,
         hashes = hashes,
+        expected = expected,
+        seen = {},
+        seen_stacks = 0,
         started = state.tick,
-        reagents_baseline = pref and safe_read(pref, LT.Reagents) or nil,
-        import_baseline = pref and safe_read(pref, LT.ImportCount) or nil,
-        last_imports = nil,
+        last_imports = pref and safe_read(pref, LT.ImportCount) or nil,
+        import_received = 0,
         saw_import = false,
         last_import = nil,
         import_complete = false,
@@ -1820,35 +1787,51 @@ local function route_release_if_stale()
     end
 end
 
+-- WHAT check: every expected reagent quantity has been released to the bus
+-- by the ingress sorter. An empty cost vector is trivially complete.
+local function route_ingress_complete(route)
+    for hash, need in pairs(route.expected or {}) do
+        if ((route.seen or {})[hash] or 0) < need then
+            return false
+        end
+    end
+    return true
+end
+
 -- One steering pass over a Logic-mode standard sorter. A waiting item is
--- held in the import slot until Output names a destination slot; Output then
--- resets itself to -1, so each arrival gets exactly one explicit decision.
--- route_fn(hash, qty) returns the destination slot index, or nil to keep the
--- item held for a later pass.
+-- held in the import slot until Output names a lane (0 straight / 1 side);
+-- Output then resets itself to -1, so each arrival gets exactly one explicit
+-- decision. route_fn(hash, qty) returns the lane, or nil to keep the item
+-- held for a later pass.
 local function steer_sorter(ref, route_fn)
     if not ref then
         return
     end
-    safe_write(ref, LT.Mode, SORTER_LOGIC_MODE)
+    -- Logic mode is persistent on the device; restore it only when it reads
+    -- back wrong instead of churning the sorter's state every tick.
+    if safe_read(ref, LT.Mode) ~= SORTER_LOGIC_MODE then
+        safe_write(ref, LT.Mode, SORTER_LOGIC_MODE)
+    end
+    -- Always powered (operator's call; the base has power to spare). An
+    -- unpowered sorter strands an item mid-transit through its export slot
+    -- until the next arrival re-powers it -- the observed multi-second lag.
+    safe_write(ref, LT.On, 1)
     local occupied = safe_slot(ref, 0, LST.Occupied)
     if type(occupied) == "number" and occupied > 0 then
         local hash = safe_slot(ref, 0, LST.OccupantHash)
         local qty = safe_slot(ref, 0, LST.Quantity)
         local out = route_fn(hash, type(qty) == "number" and qty or 1)
-        if out then
-            safe_write(ref, LT.Output, out)
-            safe_write(ref, LT.On, 1)
-        else
-            safe_write(ref, LT.On, 0)
+        if out and safe_write(ref, LT.Output, out) then
+            return { hash = hash, qty = type(qty) == "number" and qty or 1,
+                out = out }
         end
-    else
-        safe_write(ref, LT.On, 0)
     end
+    return nil
 end
 
 -- Hashes the classifier should send back to storage: every reagent the
--- controller handles, live-task cost vectors plus the durable residue
--- ledger. Covers both numeric and name keys (names resolve through hash()).
+-- controller handles, i.e. the live tasks' cost vectors. Covers both numeric
+-- and name keys (names resolve through hash()).
 local function classifier_reagent_set()
     local set = {}
     local function add_keys(tbl)
@@ -1868,9 +1851,6 @@ local function classifier_reagent_set()
         if task then
             add_keys(task.cost_vector)
         end
-    end
-    for _, amounts in pairs(state.residue) do
-        add_keys(amounts)
     end
     return set
 end
@@ -1904,13 +1884,31 @@ end
 -- meets a fresh decision; the transfer itself is serialized -- at most one
 -- family's branch diverts at a time.
 local function service_route()
-    steer_sorter(state.ingress_ref, function(hash, qty)
+    local ingress_release = steer_sorter(state.ingress_ref, function(hash, qty)
         local route = state.route
+        if route and route.expected then
+            local need = route.expected[hash]
+            if need and ((route.seen or {})[hash] or 0) < need then
+                return INGRESS_OUT_FEED
+            end
+            return INGRESS_OUT_RETURN
+        end
         if route and route.hashes[hash] then
             return INGRESS_OUT_FEED
         end
         return INGRESS_OUT_RETURN
     end)
+    if ingress_release and ingress_release.out == INGRESS_OUT_FEED then
+        local route = state.route
+        if route and route.expected and route.expected[ingress_release.hash] then
+            route.seen = route.seen or {}
+            route.seen[ingress_release.hash] =
+                (route.seen[ingress_release.hash] or 0) + ingress_release.qty
+            route.seen_stacks = (route.seen_stacks or 0) + 1
+            route.saw_import = true
+            route.last_import = state.tick
+        end
+    end
     local reagents = nil
     steer_sorter(state.classifier_ref, function(hash, qty)
         reagents = reagents or classifier_reagent_set()
@@ -1929,6 +1927,12 @@ local function service_route()
         end
         if classifier_product(hash) then
             return CLASSIFIER_OUT_PRODUCT
+        end
+        -- An open eject cycle is dumping leftovers onto the output leg:
+        -- anything that is not a known reagent or product is an ejected
+        -- leftover and goes back to storage rather than clogging the sorter.
+        if next(state.ejecting) ~= nil then
+            return CLASSIFIER_OUT_RETURN
         end
         -- Unknown prefab: hold it in the sorter and surface a diagnostic
         -- once, rather than guessing a leg.
@@ -1959,44 +1963,14 @@ local function service_route()
     elseif not route.import_complete then
         local pref = task.printer_ref or state.printer_by_name[route.family_id]
         if pref then
-            -- Movement = the import counter growing, or the import slot
-            -- holding an expected hash.
-            local imports = safe_read(pref, LT.ImportCount)
-            local occupant = safe_slot(pref, 0, LST.OccupantHash)
-            if (type(imports) == "number" and
-                imports > (route.last_imports or 0)) or
-                (type(occupant) == "number" and route.hashes[occupant]) then
-                route.saw_import = true
-                route.last_import = state.tick
-            end
-            if type(imports) == "number" then
-                route.last_imports = imports
-                -- ClearMemory fires at start_print, typically AFTER the
-                -- route armed: a read below the captured baseline is that
-                -- reset, so the delta origin rebases to the restarted
-                -- counter instead of a dead lifetime tally.
-                if type(route.import_baseline) ~= "number" then
-                    route.import_baseline = imports
-                elseif imports < route.import_baseline then
-                    route.import_baseline = 0
-                end
-            end
-            -- The whole aggregate load is inside when the import counter's
-            -- delta reaches it (post-clear counts) or the reagent DELTA over
-            -- the route's own baseline does (stack-granularity counters,
-            -- residue-blind). Releasing on anything less let late reagent
-            -- deliveries ride the bus past every flip to the classifier.
-            local need = (task.cost_total or 0) * task.count
-            local reagents = safe_read(pref, LT.Reagents)
-            if need > 0 and
-                ((type(route.import_baseline) == "number" and
-                     type(imports) == "number" and
-                     imports - route.import_baseline >= need) or
-                 (type(reagents) == "number" and
-                     type(route.reagents_baseline) == "number" and
-                     reagents - route.reagents_baseline >= need)) then
-                route.import_complete = true
-            end
+            record_route_imports(route, safe_read(pref, LT.ImportCount))
+        end
+        -- THAT check: the printer's ImportCount must cover every stack the
+        -- ingress sorter released (WHAT check above), so the last in-flight
+        -- stack is provably inside before the bus is handed to the next job.
+        if route_ingress_complete(route) and
+            (route.import_received or 0) >= (route.seen_stacks or 0) then
+            route.import_complete = true
         end
     end
     local delivered = task.resources_state == "delivered" or
@@ -2019,9 +1993,16 @@ local function service_route()
     if delivered and route.import_complete then
         route.settle = route.settle + 1
     end
+    -- The owning task keeps the route's complete-load verdict so activation
+    -- only starts after the full delivery is confirmed.
     if route.settle >= TRANSFER_SETTLE_TICKS then
+        task.load_confirmed = task.load_confirmed == true or route.import_complete == true
         route_release()
     elseif state.tick - route.started >= TRANSFER_MAX_TICKS then
+        task.load_confirmed = task.load_confirmed == true or route.import_complete == true
+        if not task.load_confirmed then
+            task.resources_state = "failed"
+        end
         add_error("transfer_timeout", "task " .. tostring(route.task_id) ..
             " route released unconfirmed after " .. TRANSFER_MAX_TICKS ..
             " ticks")
@@ -2029,18 +2010,20 @@ local function service_route()
     end
 end
 
--- Ejection lifecycle for a family's post-cancel residue. `Open` drives the
--- printer's internal reagent dump; the feed sorter holds its empty program
--- (the family has no live tasks, so the bus is in the all-through route), which
--- bounces any still-in-flight arrivals down the line to the storage return.
--- Nothing may print while Open is high, so queued tasks for the family hold
--- until the cycle closes.
+-- Ejection lifecycle for an idle family's leftover contents. `Open` drives
+-- the printer's internal reagent dump; the feed sorter holds its empty
+-- program (the family has no live tasks, so the bus is in the all-through
+-- route), which bounces any still-in-flight arrivals down the line to the
+-- storage return. Nothing may print while Open is high, so queued tasks for
+-- the family hold until the cycle closes.
 local function eject_begin(family_id)
     local ref = state.printer_by_name[family_id]
     if ref then
         safe_write(ref, LT.Open, 1)
     end
-    journal_append("eject_begin", tostring(family_id), { family_id = family_id })
+    print("PrinterController: ejecting leftover items from " ..
+        tostring(FAMILY_NAMES[family_id] or family_id))
+    checkpoint()
     return true
 end
 
@@ -2079,8 +2062,8 @@ local function eject_end(family_id)
         safe_write(ref, LT.Open, 0)
     end
     state.ejecting[family_id] = nil
-    state.residue[family_id] = nil
-    journal_append("eject_end", tostring(family_id), { family_id = family_id })
+    print("PrinterController: ejection done on " ..
+        tostring(FAMILY_NAMES[family_id] or family_id))
     checkpoint()
 end
 
@@ -2094,29 +2077,25 @@ local function family_has_live_tasks(family_id)
     return false
 end
 
--- Drain pass: residue returns to storage only once the family has no queued
--- or active work left. An Open printer cannot print, so ejecting never starts
--- mid-task; tasks that arrive during a cycle wait for it to close.
+-- Drain pass: an idle printer's leftover contents go back to storage once the
+-- family has no live work. Nothing is tracked or persisted -- the machine
+-- holds the items itself, so the check is a per-tick read of its reagent mass
+-- and slots. Once a cycle opens it runs to its bounded end even if new work
+-- queues behind it, or the queued task and the open cycle would wait on each
+-- other forever.
 local function service_ejection()
-    for family_id, amounts in pairs(state.residue) do
-        if next(amounts) ~= nil then
-            local started = state.ejecting[family_id]
-            if not started then
-                -- The drain-first check gates STARTING only: once a cycle is
-                -- under way it must run to its bounded end even if new work
-                -- queues behind it, or the queued task and the open cycle
-                -- would wait on each other forever.
-                if not family_has_live_tasks(family_id) then
-                    eject_begin(family_id)
-                    state.ejecting[family_id] = state.tick
-                end
-            else
-                local elapsed = state.tick - started
-                if elapsed >= EJECT_MAX_TICKS or
-                    (elapsed >= EJECT_MIN_TICKS and eject_is_empty(family_id)) then
-                    eject_end(family_id)
-                end
+    for family_id = 1, 6 do
+        local started = state.ejecting[family_id]
+        if started then
+            local elapsed = state.tick - started
+            if elapsed >= EJECT_MAX_TICKS or
+                (elapsed >= EJECT_MIN_TICKS and eject_is_empty(family_id)) then
+                eject_end(family_id)
             end
+        elseif not family_has_live_tasks(family_id)
+            and not eject_is_empty(family_id) then
+            eject_begin(family_id)
+            state.ejecting[family_id] = state.tick
         end
     end
 end
@@ -2129,6 +2108,56 @@ local function set_phase_or_fallback()
     end
 end
 
+-- True when this task is the oldest non-terminal task for its family: the
+-- print gate. A ready task waits behind earlier same-family work even when
+-- its load arrived first -- printing is strict FIFO per printer.
+local function is_next_family_task(task)
+    for _, tid in ipairs(state.task_order) do
+        local t = state.tasks[tid]
+        if t and t.family_id == task.family_id and not TERMINAL[t.state] then
+            return t == task
+        end
+    end
+    return false
+end
+
+-- Fail a task with the same reservation cleanup a cancel performs: the
+-- undelivered share is released while the delivered share stays physically
+-- inside the printer and is returned once the family goes idle. Without
+-- this a failed task's ledger record and owner aggregate leaked forever.
+local function fail_task(task, error_code)
+    release_batch(task.owner, task.reservation_id)
+    transition(task, ST.FAILED, error_code)
+end
+
+pause_active_task = function(task)
+    local printer_ref = task.printer_ref or state.printer_by_name[task.family_id]
+    if not printer_ref or
+        (task.state ~= ST.ACTIVE and
+         state.active_task_by_printer[printer_ref] ~= task.task_id) then
+        return false
+    end
+    if task.state == ST.ACTIVE then
+        if task.activated then
+            task.load_confirmed = true
+        end
+        local done, ratio = read_print_progress(printer_ref, task)
+        task.done_count = done
+        task.partial = ratio
+    end
+    stop_print(printer_ref)
+    if state.active_task_by_printer[printer_ref] == task.task_id then
+        state.active_task_by_printer[printer_ref] = nil
+    end
+    task.export_baseline = nil
+    task.export_clear_sent = nil
+    task.activated = nil
+    task.partial = 0
+    task.start_wait = 0
+    transition(task, ST.PAUSED)
+    return true
+end
+
 -- Tick loop body: advance each task through its lifecycle. Each task is served
 -- in isolation: a throw in one task (external I/O, a latent bug) is captured,
 -- logged, and that one task is marked failed -- it can neither skip the end-of
@@ -2139,30 +2168,22 @@ local function service_one(task)
     route_release_if_stale()
     if task.state == ST.QUEUED then
         local printer_ref = state.printer_by_name[task.family_id]
-        -- A family mid-ejection cannot print (Open blocks it); the task stays
-        -- queued until the residue cycle closes. Transfers are serialized:
-        -- the shared bus may carry at most one delivery, so a queued task
-        -- also waits while another family's route is armed.
+        -- A family mid-ejection cannot take deliveries (Open blocks the
+        -- printer); the task stays queued until the residue cycle closes.
+        -- Transfers are serialized: the shared bus may carry at most one
+        -- delivery, so a queued task also waits while another family's route
+        -- is armed. The printer itself does NOT gate this stage: resources
+        -- prefetch into the machine while a predecessor is still printing.
         if printer_ref and not state.ejecting[task.family_id]
             and not state.route then
             -- The route is armed BEFORE the storage request fires so the
             -- delivery always meets a programmed path: the target branch
-            -- diverts, every other branch passes through. The aggregated
-            -- request then goes out BEFORE Activate so resources_state is
-            -- already truthful when the tile flips to printing.
+            -- diverts, every other branch passes through.
             route_open(task)
             request_storage_reservation(task)
-            transition(task, ST.ACTIVE)
-            local ok, err = start_print(printer_ref,
-                state.printers[printer_ref], task)
-            if ok == false then
-                transition(task, ST.FAILED, err or "start_failed")
-            end
-            -- ok == nil: the counter clear was issued or is still being
-            -- verified; the task is ACTIVE without a baseline and the ACTIVE
-            -- branch continues the start on the next pass.
+            transition(task, ST.DELIVERING)
         end
-    elseif task.state == ST.ACTIVE then
+    elseif task.state == ST.DELIVERING then
         -- Responses lost across a halt are re-issued here (storage dedupes by
         -- client_request_id); restore_state marks the record storage_retry.
         -- A re-issue needs the bus like any delivery: it waits for the
@@ -2178,64 +2199,118 @@ local function service_one(task)
                 request_storage_reservation(task)
             end
         end
+        if task.resources_state == "failed" then
+            -- The reservation was rejected or the sends errored: the job can
+            -- never run, so fail it instead of waiting forever.
+            fail_task(task, "resources_unavailable")
+        elseif not state.route or state.route.task_id ~= task.task_id then
+            if task.load_confirmed ~= nil then
+                -- This task's route released with a recorded verdict (settled
+                -- or timed out): the delivery stage is over either way -- a
+                -- foreign route on the bus is the successor's, not ours.
+                transition(task, ST.READY)
+            elseif not state.route then
+                -- The route vanished without a verdict (the route table is
+                -- transient, lost in a halt mid-transfer): re-arm so in-flight
+                -- stragglers still divert into this printer.
+                route_open(task)
+            end
+            -- A foreign route while no verdict is recorded cannot happen (a
+            -- release always stamps load_confirmed first); wait it out.
+        end
+    elseif task.state == ST.READY then
+        local printer_ref = task.printer_ref or state.printer_by_name[task.family_id]
+        if printer_ref and
+            state.active_task_by_printer[printer_ref] == task.task_id and
+            not is_next_family_task(task) then
+            pause_active_task(task)
+        elseif not printer_ref then
+            fail_task(task, "no_printer")
+        elseif task.resources_state == "failed" then
+            fail_task(task, "resources_unavailable")
+        -- Print start needs all three: this task is next for its family
+        -- (strict FIFO), the printer is unclaimed or claimed by THIS task
+        -- (the counter-clear pass binds it before start_print returns), and
+        -- it is not faulted (a faulted printer holds the task instead of
+        -- cascade-failing the queue behind a predecessor that just died on
+        -- the same fault).
+        elseif is_next_family_task(task)
+            and (state.active_task_by_printer[printer_ref] == nil or
+                 state.active_task_by_printer[printer_ref] == task.task_id)
+            and not printer_faulted(printer_ref) then
+            local ok, err = start_print(printer_ref,
+                state.printers[printer_ref], task)
+            if ok == nil then
+                -- The counter clear was issued or is still being verified;
+                -- retry next pass, bounded by START_WAIT_MAX.
+                task.start_wait = (task.start_wait or 0) + 1
+                if task.start_wait >= START_WAIT_MAX then
+                    fail_task(task, err or "start_failed")
+                end
+            elseif ok == false then
+                fail_task(task, err or "start_failed")
+            else
+                transition(task, ST.ACTIVE)
+            end
+        end
+    elseif task.state == ST.ACTIVE and not is_next_family_task(task) then
+        pause_active_task(task)
+    elseif task.state == ST.ACTIVE then
+        -- Legacy-restored tasks may still carry a pending storage_retry (the
+        -- delivering branch owns re-issue for new tasks).
+        local res_record = state.reserved_ledger[
+            reservation_key(task.owner, task.reservation_id)]
+        if res_record and res_record.storage_retry then
+            if not state.route or state.route.task_id == task.task_id then
+                res_record.storage_retry = nil
+                if not state.route then
+                    route_open(task)
+                end
+                request_storage_reservation(task)
+            end
+        end
         local printer_ref = task.printer_ref or state.printer_by_name[task.family_id]
         if not printer_ref then
-            transition(task, ST.FAILED, "no_printer")
+            fail_task(task, "no_printer")
         elseif printer_faulted(printer_ref) then
             stop_print(printer_ref)
-            record_residue(task)
-            transition(task, ST.FAILED, "printer_fault")
+            fail_task(task, "printer_fault")
         elseif task.export_baseline == nil then
-            -- Not started yet (or the baseline could not be captured): try
-            -- start_print; a transient counter-read failure keeps the task
-            -- here and retries next tick, bounded by START_WAIT_MAX.
+            -- Restored task that never captured a baseline: try start_print;
+            -- a transient counter-read failure retries next tick, bounded by
+            -- START_WAIT_MAX.
             local ok, err = start_print(printer_ref,
                 state.printers[printer_ref], task)
             if ok == nil then
                 task.start_wait = (task.start_wait or 0) + 1
                 if task.start_wait >= START_WAIT_MAX then
-                    transition(task, ST.FAILED, err or "start_failed")
+                    fail_task(task, err or "start_failed")
                 end
             elseif not ok then
-                transition(task, ST.FAILED, err or "start_failed")
+                fail_task(task, err or "start_failed")
             end
         elseif task.resources_state == "failed" then
-            -- The reservation was rejected or the sends errored: the job can
-            -- never run, so fail it visibly instead of waiting forever.
-            transition(task, ST.FAILED, "resources_unavailable")
-        elseif task.resources_state == "delivered" then
-            -- The fabricator drops Activate while it cannot produce, so it is
-            -- pressed ONCE when the machine's stored reagent mass covers the
-            -- whole job -- the user-visible "all items are in the printer".
-            -- (Pressing from reservation-ack time just made the empty printer
-            -- drop it again every tick.) The elapsed fallback covers a
-            -- printer whose Reagents read never reflects the load.
+            fail_task(task, "resources_unavailable")
+        elseif task.resources_state == "delivered" or task.load_confirmed then
             if not task.activated then
-                -- Primed = THIS job's load inside: the reagent mass delta
-                -- from the task's own pre-delivery baseline (so residue can
-                -- never prime a machine that still lacks the recipe mass),
-                -- or the cleared ImportCount reaching the aggregate count.
-                local need = (task.cost_total or 0) * task.count
-                local reagents = safe_read(printer_ref, LT.Reagents)
-                local primed = type(reagents) == "number" and
-                    type(task.reagents_baseline) == "number" and
-                    reagents - task.reagents_baseline >= need
-                if not primed then
-                    local imports = safe_read(printer_ref, LT.ImportCount)
-                    primed = type(imports) == "number" and imports >= need
-                end
-                task.delivered_ticks = (task.delivered_ticks or 0) + 1
-                if not primed and
-                    task.delivered_ticks >= ACTIVATE_FALLBACK_TICKS then
-                    primed = true
-                    add_error("activate_unprimed",
-                        "task " .. tostring(task.task_id) ..
-                        " activated without full reagent mass")
-                end
-                if primed then
+                if task.load_confirmed == true then
                     safe_write(printer_ref, LT.On, 1)
                     safe_write(printer_ref, LT.Activate, 1)
                     task.activated = true
+                    print("PrinterController: task " .. tostring(task.task_id) ..
+                        " activated (all items inside)")
+                end
+            end
+            -- Watchdog: once activated the machine must keep On/Activate
+            -- asserted -- the fabricator drops Activate on its own when it
+            -- stalls and nothing re-presses it. Verify each tick and rewrite
+            -- ONLY the flag that reads low.
+            if task.activated then
+                if safe_read(printer_ref, LT.On) ~= 1 then
+                    safe_write(printer_ref, LT.On, 1)
+                end
+                if safe_read(printer_ref, LT.Activate) ~= 1 then
+                    safe_write(printer_ref, LT.Activate, 1)
                 end
             end
             local done, ratio = read_print_progress(printer_ref, task)
@@ -2252,6 +2327,11 @@ local function service_one(task)
                 stop_print(printer_ref)
                 transition(task, ST.AWAITING_OUTPUT)
             end
+        end
+    elseif task.state == ST.PAUSED then
+        if is_next_family_task(task) then
+            task.start_wait = 0
+            transition(task, ST.READY)
         end
     elseif task.state == ST.AWAITING_OUTPUT then
         transition(task, ST.OUTPUT_DONE)
@@ -2271,12 +2351,12 @@ local function service_tasks()
     -- transfer BEFORE any task can fire a new reservation this tick, so a
     -- freshly claimed delivery always meets a programmed path.
     service_route()
-    for index = #state.task_order, 1, -1 do
+    -- Front-to-back: the queue is FIFO, so the oldest task gets first claim on
+    -- the bus and the printer this tick.
+    for index = 1, #state.task_order do
         local task_id = state.task_order[index]
-        local task = state.tasks[task_id]
-        if not task then
-            state.task_order[index] = nil
-        else
+        local task = task_id and state.tasks[task_id]
+        if task then
             local ok, err = pcall(service_one, task)
             if not ok then
                 add_error("task_service_error", tostring(err) .. " on " .. tostring(task_id))
@@ -2290,6 +2370,17 @@ local function service_tasks()
             end
         end
     end
+    -- Compact dangling order entries into a fresh dense array: writing nil
+    -- into the middle would make #task_order unreliable and silently hide the
+    -- tail from every ipairs/#-based pass (the original "missing" tasks).
+    local order = {}
+    for index = 1, #state.task_order do
+        local task_id = state.task_order[index]
+        if state.tasks[task_id] then
+            order[#order + 1] = task_id
+        end
+    end
+    state.task_order = order
     -- The end-of-tick checkpoint always runs, even if a task above failed, so the
     -- durable recovery point is never skipped by a single bad task.
     checkpoint()
@@ -2338,8 +2429,12 @@ local function initialize_devices()
     local resumed = nil
     for _, task_id in ipairs(state.task_order) do
         local t = state.tasks[task_id]
-        if t and t.state == ST.ACTIVE and t.resources_state ~= nil
-            and t.resources_state ~= "pending" then
+        -- A delivering task whose route died with the chip re-arms here; a
+        -- restored active task with resources still in flight does too (the
+        -- delivering service pass covers the rest from the first tick on).
+        if t and ((t.state == ST.DELIVERING and t.load_confirmed == nil) or
+            (t.state == ST.ACTIVE and t.resources_state ~= nil and
+             t.resources_state ~= "pending")) then
             resumed = t
             break
         end
@@ -2417,7 +2512,7 @@ initialize()
 while true do
     -- The whole tick is guarded: an uncaught error anywhere in the loop is
     -- captured, logged, and the chip survives to the next yield instead of
-    -- halting. The journal/checkpoint inside service_tasks already make the
+    -- halting. The checkpoint inside service_tasks already makes the
     -- recovery point durable; this is the last line of crash protection.
     local ok, err = pcall(function()
         state.tick = state.tick + 1

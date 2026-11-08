@@ -98,7 +98,6 @@ local export_code = [[
     _exports.service_one = service_one
     _exports.service_tasks = service_tasks
     _exports.service_ejection = service_ejection
-    _exports.record_residue = record_residue
     _exports.checkpoint = checkpoint
     _exports.restore_state = restore_state
     return _exports
@@ -339,8 +338,7 @@ do
 
     ok(type(m1.state) == "table", "P1.1 fresh boot boots cleanly with no durable state")
     ok(count_table_values(m1.state.tasks) == 0, "P1.2 fresh boot recovers zero tasks")
-    ok(count_table_values(m1.state.journal) == 0, "P1.3 fresh boot starts with an empty journal")
-    ok(m1.state.journal_seq == 0, "P1.4 fresh boot journal_seq is 0")
+    ok(m1.state.journal == nil, "P1.3 no journal is kept (the snapshot is the recovery point)")
     ok(count_table_values(m1.state.reserved_ledger) == 0, "P1.5 fresh boot recovers zero reservations")
 
     -- A request that is not persisted: the durable store still stays empty until
@@ -352,7 +350,7 @@ end
 --------------------------------------------
 -- TEST P2: Create journals + checkpoints
 --------------------------------------------
-print("\n[TEST P2] A create journals and checkpoints durably")
+print("\n[TEST P2] A create checkpoints durably")
 
 do
     local m = new_module()
@@ -371,24 +369,6 @@ do
     -- The durable store must hold a JSON snapshot (ic.persist + util.json).
     local raw = ctx.store["persist:" .. PERSISTENCE_KEY]
     ok(type(raw) == "string" and #raw > 0, "P2.2 a durable snapshot was flushed to ic.persist")
-
-    -- The in-memory journal captured both the create and the queued transition.
-    local saw_created, saw_transition, saw_seq = false, false, false
-    for _, entry in ipairs(m.state.journal or {}) do
-        if entry.op == "task_created" then
-            saw_created = true
-        end
-        if entry.op == "transition" and entry.to == "queued" then
-            saw_transition = true
-        end
-        if entry.op == "checkpoint" then
-            saw_seq = true
-        end
-    end
-    ok(saw_created, "P2.3 the journal recorded a task_created entry")
-    ok(saw_transition, "P2.4 the journal recorded a transition to queued")
-    ok(saw_seq, "P2.5 a checkpoint entry was recorded to the journal")
-    ok(m.state.journal_seq >= 3, "P2.6 journal_seq advanced to at least 3 (create, transition, checkpoint)")
 
     -- The durable snapshot decodes to a complete, valid shape.
     local blob = json.decode(raw)
@@ -409,18 +389,6 @@ do
         end
     end
     ok(foundTask, "P2.12 the durable snapshot names the created task + reservation")
-
-    -- A checkpoint entry records the journal_seq it captured -- the recovery point.
-    local lastCheckpointSeq = 0
-    for i = #m.state.journal, 1, -1 do
-        local entry = m.state.journal[i]
-        if entry.op == "checkpoint" then
-            lastCheckpointSeq = entry.journal_seq
-            break
-        end
-    end
-    ok(lastCheckpointSeq >= m.state.journal_seq - 1,
-        "P2.13 the final checkpoint recorded the current journal_seq")
 end
 
 --------------------------------------------
@@ -523,6 +491,11 @@ do
     ctx.handlers = nil
 
     local m5 = new_module()
+    -- A storage line that accepts every send, so the delivery completes and
+    -- the task can reach the start gate.
+    ctx.handlers["storage.request"] = function(payload, sender)
+        return { api_version = 2, ok = true }
+    end
     local created = m5.printers_request({
         api_version = 2,
         client_request_id = "job-5",
@@ -533,11 +506,14 @@ do
     }, OWNER)
     local taskId = created.task_id
 
-    -- Drive the task from queued to active; service_tasks checkpoints at the
-    -- end. Two passes: the first issues the counter clear, the second verifies
-    -- it and completes start_print (the busy binding lands there).
-    m5.service_tasks()
-    m5.service_tasks()
+    -- Drive the task through delivering -> ready -> active; service_tasks
+    -- checkpoints at the end of each pass. With no feed splitters the route
+    -- auto-confirms its load, so the bounded walk lands inside a few passes.
+    for _ = 1, 20 do
+        if m5.state.tasks[taskId].state ~= "active" then
+            m5.service_tasks()
+        end
+    end
     ok(m5.state.tasks[taskId] and m5.state.tasks[taskId].state == "active",
         "P5.1 service_tasks moved the task to active")
     ok(m5.state.active_task_by_printer["autolathe-ref"] == taskId,
@@ -599,7 +575,7 @@ end
 --------------------------------------------
 -- TEST P7: Cancel is journaled + survives a restart with its release
 --------------------------------------------
-print("\n[TEST P7] Cancel is journaled and survives a restart")
+print("\n[TEST P7] Cancel is checkpointed and survives a restart")
 
 do
     ctx.store = {}
@@ -638,13 +614,19 @@ end
 --------------------------------------------
 -- TEST P8: A reached task requests storage (aggregated), journaled before send
 --------------------------------------------
-print("\n[TEST P8] A reached task requests storage (aggregated), journaled before send")
+print("\n[TEST P8] A reached task requests storage (aggregated), checkpointed before send")
 
 do
     ctx.store = {}
     ctx.handlers = nil
 
     local m8 = new_module()
+    -- Capture the wire payloads the controller fans out to storage.
+    local sent = {}
+    ctx.handlers["storage.request"] = function(payload, sender)
+        sent[#sent + 1] = payload
+        return { api_version = 2, ok = true }
+    end
     local created = m8.printers_request({
         api_version = 2,
         client_request_id = "job-8",
@@ -656,37 +638,28 @@ do
     ok(created and created.ok == true, "P8.1 the task was created")
     local taskId = created.task_id
 
-    -- Drive the queue once: a reached task is pulled to active and the
-    -- controller requests the AGGREGATED quantity from storage once. The
-    -- storage line itself is not mocked here, so the external send is a guarded
-    -- no-result; what we lock is that the controller COMPUTED the aggregate
-    -- and journaled the intent durably BEFORE the external send, so a halt
-    -- between "reached" and "delivered" recovers the request without re-aggregating.
+    -- Drive the queue once: a reached task leaves the queue for delivery and
+    -- the controller requests the AGGREGATED quantity from storage once per
+    -- reagent hash. The durable intent (record.storage_requested) is
+    -- checkpointed BEFORE the external send, so a halt between "reached" and
+    -- "delivered" recovers the request without re-aggregating.
     m8.service_tasks()
 
-    ok(m8.state.tasks[taskId] and m8.state.tasks[taskId].state == "active",
-        "P8.2 a reached task is active after one service pass")
+    ok(m8.state.tasks[taskId] and m8.state.tasks[taskId].state == "delivering",
+        "P8.2 a reached task starts delivering after one service pass")
 
-    -- The aggregate is fanned out to one storage request PER reagent hash,
-    -- journaled (durable, before the send). The per-reagent quantity is the
-    -- ceiling of that reagent's aggregate mass (1 g == 1 item), so for this
-    -- single-reagent recipe it is ceil(2 x 3) = 6.
-    local saw_storage_request, saw_qty, req_count, saw_hash = false, nil, 0, false
-    for _, entry in ipairs(m8.state.journal or {}) do
-        if entry.op == "storage_request" then
-            saw_storage_request = true
-            req_count = req_count + 1
-            saw_qty = entry.quantity
-            ok(entry.reservation_id ~= nil,
-                "P8.3 the storage-request entry carried the reservation id")
-            ok(entry.prefab_hash ~= nil,
-                "P8.3 the storage-request entry carried the reagent prefab hash")
-        end
-    end
-    ok(saw_storage_request, "P8.4 a reached task journaled its storage request")
-    ok(req_count == 1, "P8.5a exactly one storage request was fanned out for the single reagent")
-    ok(saw_qty == 6,
-        "P8.5 the journaled storage request carried ceil(aggregate grams) = 6")
+    -- The per-reagent quantity is the ceiling of that reagent's aggregate
+    -- mass (1 g == 1 item), so for this single-reagent recipe it is
+    -- ceil(2 x 3) = 6.
+    ok(#sent == 1, "P8.5a exactly one storage request was fanned out for the single reagent")
+    ok(sent[1] and sent[1].reservation_id ~= nil,
+        "P8.3 the storage request carried the reservation id")
+    ok(sent[1] and sent[1].prefab_hash ~= nil,
+        "P8.3 the storage request carried the reagent prefab hash")
+    ok(sent[1] and sent[1].quantity == 6,
+        "P8.5 the storage request carried ceil(aggregate grams) = 6")
+    ok(m8.state.tasks[taskId].resources_state == "delivered",
+        "P8.4 the accepted request marked the task delivered")
 
     -- The controller aggregated per-item x count on the source chip: 2 x 3 = 6.
     ok(m8.state.reserved[OWNER] == 6,
@@ -696,16 +669,16 @@ end
 --------------------------------------------
 -- TEST P9: Post-cancel residue survives a restart (durable ledger)
 --------------------------------------------
-print("\n[TEST P9] Post-cancel residue survives a restart")
+print("\n[TEST P9] Post-cancel leftovers eject after a restart (no ledger needed)")
 
 do
     ctx.store = {}
     ctx.handlers = nil
 
     local m9 = new_module()
-    -- A storage line that accepts every send, so the task's delivered_reagents
-    -- is populated when it is reached (2g x 3 = 6 in flight). The mock
-    -- dispatches net.request by method name, matching the real signature.
+    -- A storage line that accepts every send, so the delivery is acknowledged
+    -- in flight. The mock dispatches net.request by method name, matching the
+    -- real signature.
     ctx.handlers["storage.request"] = function(payload, sender)
         return { api_version = 2, ok = true }
     end
@@ -719,28 +692,35 @@ do
     }, OWNER)
     local taskId = created.task_id
 
-    -- Reach the task (storage sends, Activate fires), then cancel it mid-run:
-    -- the delivered-but-unconsumed grams become residue.
+    -- Reach the task, then cancel it mid-delivery: the reservation releases
+    -- while the delivered items stay physically inside the printer.
     m9.service_tasks()
-    ok(m9.state.tasks[taskId] and m9.state.tasks[taskId].state == "active",
-        "P9.1 the task is active after service")
+    ok(m9.state.tasks[taskId] and m9.state.tasks[taskId].state == "delivering",
+        "P9.1 the task is delivering after service")
     m9.printers_cancel({ task_id = taskId, api_version = 2, owner = OWNER }, OWNER)
-    ok(m9.state.residue[1] and m9.state.residue[1][9] == 6,
-        "P9.2 cancel-active recorded 6 residue grams on family 1")
+    ok(m9.state.reserved[OWNER] == nil,
+        "P9.2 the cancel released the reservation")
     ok(type(ctx.store["persist:" .. PERSISTENCE_KEY]) == "string",
-        "P9.3 the residue was checkpointed to ic.persist")
+        "P9.3 the cancel was checkpointed to ic.persist")
 
-    -- Restart: the residue ledger restores so the ejection pass can resume.
+    -- Restart: the cancelled task survives; the ejection pass needs no saved
+    -- ledger -- the printer's own contents drive it.
     local m9b = new_module()
-    ok(m9b.state.residue[1] and m9b.state.residue[1][9] == 6,
-        "P9.4 the residue ledger survived the restart (normalized numeric keys)")
     ok(m9b.state.tasks[taskId] and m9b.state.tasks[taskId].state == "cancelled",
-        "P9.5 the cancelled task survived the restart")
+        "P9.4 the cancelled task survived the restart")
 
-    -- With no live family work the ejection pass starts on the recovered chip.
+    -- The printer still holds the delivered items: an idle printer with
+    -- contents starts an eject cycle on the recovered chip.
+    ctx.ic.enums.LogicType.Reagents = 120
+    local real_read = ctx.ic.read_id
+    ctx.ic.read_id = function(ref_id, logic_type)
+        if logic_type == 120 then return 6 end
+        return 0
+    end
     m9b.service_ejection()
     ok(m9b.state.ejecting[1] ~= nil,
-        "P9.6 the recovered chip begins ejection for the restored residue")
+        "P9.5 the recovered chip ejects the printer's leftover items")
+    ctx.ic.read_id = real_read
 end
 
 --------------------------------------------
@@ -769,14 +749,9 @@ do
     }, OWNER)
     local taskId = created.task_id
 
-    -- ~14KB of journal: over one value's cap but under the chunked budget, so
-    -- the snapshot splits at FULL fidelity -- no degradation at all.
-    for i = 1, 100 do
-        m10.state.journal[#m10.state.journal + 1] = {
-            seq = i, op = "filler", task_id = taskId, tick = i,
-            detail = string.rep("x", 120),
-        }
-    end
+    -- ~14KB of filler on the task: over one value's cap but under the chunked
+    -- budget, so the snapshot splits at FULL fidelity -- no degradation at all.
+    m10.state.tasks[taskId].filler = string.rep("x", 14000)
     ok(m10.checkpoint() == true,
         "P10.1 the checkpoint writes past the per-value limit")
     local raw = ctx.store["persist:" .. PERSISTENCE_KEY]
@@ -794,11 +769,10 @@ do
     end
     ok(total <= 31200,
         "P10.2 the chunked payload fits the total budget (" .. total .. "B)")
-    ok(m10.state.persist_degraded == nil,
-        "P10.3 full fidelity is kept -- no degradation inside the budget")
     local blob = json.decode(table.concat(parts))
-    ok(type(blob) == "table" and type(blob.tasks) == "table",
-        "P10.3 reassembled chunks decode to the snapshot")
+    ok(type(blob) == "table" and type(blob.tasks) == "table" and
+        blob.tasks[taskId] and blob.tasks[taskId].task_id == taskId,
+        "P10.3 reassembled chunks decode to the full-fidelity snapshot")
 
     -- Live tasks, the ledger, and the idempotency key survive a restart that
     -- restores through the chunked layout.
@@ -811,8 +785,12 @@ do
         "P10.4 the reservation ledger survives the chunks")
 
     -- The reported failure shape: a cancel issued while the snapshot is over
-    -- the single-value limit must still land durably.
-    m10b.state.journal = {}
+    -- the single-value limit must still land durably. The restored task still
+    -- carries the filler from the chunked blob; drop it so the post-cancel
+    -- snapshot is small again.
+    if m10b.state.tasks[taskId] then
+        m10b.state.tasks[taskId].filler = nil
+    end
     local c = m10b.printers_cancel(
         { task_id = taskId, api_version = 2, owner = OWNER }, OWNER)
     ok(c and c.ok == true, "P10.5 the cancel succeeds")
@@ -828,18 +806,16 @@ do
     ok(re and re.ok == true and re.already_cancelled == true,
         "P10.6 re-cancelling a cancelled task reports ok")
 
-    -- Past the TOTAL chunked budget the staged degradation still engages and
-    -- still lands the live state.
-    for i = 1, 400 do
-        m10c.state.journal[#m10c.state.journal + 1] = {
-            seq = i, op = "filler", task_id = taskId, tick = i,
-            detail = string.rep("x", 120),
-        }
+    -- Past the TOTAL chunked budget the checkpoint refuses loudly instead of
+    -- freezing the durable recovery point on a stale blob.
+    if m10c.state.tasks[taskId] then
+        m10c.state.tasks[taskId].filler = string.rep("x", 40000)
     end
-    ok(m10c.checkpoint() == true,
-        "P10.7 the checkpoint still writes past the total budget")
-    ok(m10c.state.persist_degraded ~= nil,
-        "P10.7 degradation is reported past the chunked budget")
+    local errors_before = m10c.state.errors_seen
+    ok(m10c.checkpoint() == false,
+        "P10.7 a snapshot past the total budget fails the checkpoint")
+    ok(m10c.state.errors_seen > errors_before,
+        "P10.7 the oversize failure is logged, not silent")
 end
 
 --------------------------------------------

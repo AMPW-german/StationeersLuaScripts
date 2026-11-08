@@ -95,6 +95,9 @@ local function make_sandbox()
                              cost_vector = { Iron = 5 } }
                 elseif method == "printers.cancel" then
                     resp = { api_version = 2, ok = true, task_id = "task-1" }
+                elseif method == "printers.reorder" then
+                    resp = { api_version = 2, ok = true, task_id = payload.task_id,
+                             direction = payload.direction }
                 else
                     resp = { api_version = 2, ok = false, err_code = "unknown_method" }
                 end
@@ -172,7 +175,7 @@ local function new_module()
         error("could not find main-loop marker in PrinterControlConsole.lua")
     end
     local body = string.sub(source, 1, marker - 1)
-    body = body .. "\nreturn { state=state, submit_request=submit_request, cancel_task=cancel_task, fetch_controller_state=fetch_controller_state }\n"
+    body = body .. "\nreturn { state=state, submit_request=submit_request, cancel_task=cancel_task, reorder_task=reorder_task, fetch_controller_state=fetch_controller_state, reagent_rows=reagent_rows, render_recipe_list=render_recipe_list, render_printer_page=render_printer_page, render_tasks_page=render_tasks_page }\n"
     local chunk, err = loadstring(body)
     if not chunk then
         error("printer console body failed to load: " .. tostring(err))
@@ -254,6 +257,54 @@ check("the PrinterCatalog module populated state.catalog.families",
     type(mod.state.catalog) == "table" and type(mod.state.catalog.families) == "table" and
     mod.state.catalog.families.TestFam ~= nil)
 
+-- ================== Test 1b: missing inventory entries are zero ==================
+
+print("\n--- Test 1b: reagents absent from a known inventory are zero and short ---")
+mod.state.inventory = { map = {}, revision = "empty" }
+local reagent_entry = mod.state.catalog.families.TestFam.IronBar
+local reagent_status = mod.reagent_rows(reagent_entry, 1)
+check("missing reagent inventory entry reports zero stored",
+    #reagent_status == 1 and reagent_status[1].avail == 0)
+check("missing reagent inventory entry is marked short",
+    #reagent_status == 1 and reagent_status[1].status == "short")
+mod.state.inventory = nil
+
+-- ================== Test 1c: open overlay blocks recipe-card selection ==================
+
+print("\n--- Test 1c: recipe cards cannot change selection behind the overlay ---")
+mod.state.catalog.families.autolathe = {
+    OverlayItem = { reagents = { Iron = 1 }, valid = true },
+}
+mod.state.create_family = "TestFam"
+mod.state.create_recipe = "IronBar"
+mod.state.create_open = true
+local rendered = {}
+local surface = {
+    element = function(_, spec) rendered[#rendered + 1] = spec end,
+}
+mod.render_recipe_list(surface, 0, 0, 1024, 600, nil)
+local card
+local search, source
+for _, spec in ipairs(rendered) do
+    if spec.id == "rr_1_bg" then
+        card = spec
+    elseif spec.id == "f_search" then
+        search = spec
+    elseif spec.id == "f_source" then
+        source = spec
+    end
+end
+check("recipe card rendered for click-through regression test", card ~= nil)
+check("search occupies its own full-width first row",
+    search ~= nil and search.rect.y == 0 and search.rect.w == 998)
+check("source filter moved to the second row",
+    source ~= nil and source.rect.y == 28)
+if card then card.on_click() end
+check("clicking a recipe card behind overlay leaves selection unchanged",
+    mod.state.create_recipe == "IronBar" and mod.state.create_family == "TestFam")
+mod.state.create_open = false
+mod.state.catalog.families.autolathe = nil
+
 -- ================== Test 2: not-ready refuses submit ==================
 
 print("\n--- Test 2: submit refused when controller not ready ---")
@@ -275,8 +326,131 @@ mod.fetch_controller_state()
 check("controller_state is ready after poll",
     mod.state.controller_state ~= nil and mod.state.controller_state.phase == "ready")
 
-mod.state.preferences.selected_family = "TestFam"
-mod.state.preferences.selected_recipe = "IronBar"
+-- ================== Test 2b: printer info and tasks use separate rows ==================
+
+print("\n--- Test 2b: printer identity is above a full-width task row ---")
+mod.state.controller_state.tasks = {
+    { task_id = "layout-task", family_id = 1, item = "ItemIronIngot",
+      count = 1, done_count = 0, state = "queued" },
+}
+rendered = {}
+mod.render_printer_page(surface, 1024, 768, 1)
+local ph_icon, ph_name, ph_status, task_panel
+for _, spec in ipairs(rendered) do
+    if spec.id == "ph_icon" then ph_icon = spec end
+    if spec.id == "ph_name" then ph_name = spec end
+    if spec.id == "ph_status" then ph_status = spec end
+    if spec.id == "pt_1_bg" then task_panel = spec end
+end
+check("printer icon/name/status occupy the top row",
+    ph_icon and ph_name and ph_status and ph_icon.rect.y == 36 and
+    ph_name.rect.y == 40 and ph_status.rect.y == 58)
+check("task panel row starts below the printer identity and spans the screen",
+    task_panel ~= nil and task_panel.rect.x == 12 and task_panel.rect.y == 100 and
+    task_panel.rect.w == 1000)
+mod.state.controller_state.tasks = {}
+
+print("\n--- Test 2c: task list filters, groups, searches, scrolls, and reorders ---")
+mod.state.controller_state.tasks = {}
+for i = 1, 25 do
+    mod.state.controller_state.tasks[i] = {
+        task_id = "queue-" .. i, family_id = 1, family_name = "autolathe",
+        item = i == 25 and "ItemCopperIngot" or "ItemIronBar",
+        count = 10, done_count = 3, state = "queued",
+    }
+end
+mod.state.controller_state.tasks[#mod.state.controller_state.tasks + 1] = {
+    task_id = "active-pipe", family_id = 2, family_name = "pipe_bender",
+    item = "ItemPipe", count = 1, done_count = 0, state = "active",
+}
+mod.state.controller_state.tasks[#mod.state.controller_state.tasks + 1] = {
+    task_id = "queued-pipe", family_id = 2, family_name = "pipe_bender",
+    item = "ItemPipe", count = 1, done_count = 0, state = "queued",
+}
+mod.state.task_filter_family = nil
+mod.state.task_search = ""
+mod.state.task_collapsed = {}
+rendered = {}
+local scroll_surface = {
+    element = function(_, spec)
+        rendered[#rendered + 1] = spec
+        if spec.type == "scrollview" then
+            return {
+                element = function(_, child) rendered[#rendered + 1] = child end,
+            }
+        end
+    end,
+}
+mod.render_tasks_page(scroll_surface, 1024, 768)
+local family_filter, item_search, scroll_view, first_count, first_down, active_down
+local headers, task_rows = {}, 0
+for _, spec in ipairs(rendered) do
+    if spec.id == "tq_family" then family_filter = spec end
+    if spec.id == "tq_search" then item_search = spec end
+    if spec.id == "tq_scroll" then scroll_view = spec end
+    if spec.id == "tq_1_header" then headers[1] = spec end
+    if spec.id == "tq_2_header" then headers[2] = spec end
+    if spec.id == "tq_1_task_1_count" then first_count = spec end
+    if spec.id == "tq_1_task_1_down" then first_down = spec end
+    if spec.id == "tq_2_task_1_down" then active_down = spec end
+    if spec.id and string.find(spec.id, "^tq_1_task_%d+_name$") then
+        task_rows = task_rows + 1
+    end
+end
+check("task screen has printer filter and item search", family_filter and item_search)
+check("task list uses a scrollview sized for all rows",
+    scroll_view and tonumber(scroll_view.props.content_height) > scroll_view.rect.h)
+check("printer types render as collapsible groups", headers[1] and headers[2] and headers[1].on_click)
+check("all matching tasks render in the printer group", task_rows == 25)
+check("task done/total field is wider than the previous 44px field",
+    first_count and first_count.rect.w > 44)
+check("queued tasks expose reorder controls", first_down and first_down.on_click)
+check("active tasks expose reorder controls", active_down and active_down.on_click)
+if headers[1] then headers[1].on_click() end
+rendered = {}
+mod.render_tasks_page(scroll_surface, 1024, 768)
+local collapsed_rows = 0
+for _, spec in ipairs(rendered) do
+    if spec.id and string.find(spec.id, "^tq_1_task_%d+_name$") then
+        collapsed_rows = collapsed_rows + 1
+    end
+end
+check("collapsing a printer group hides its task rows",
+    mod.state.task_collapsed[1] and collapsed_rows == 0)
+mod.state.task_collapsed[1] = false
+if family_filter then family_filter.on_change(1) end
+check("printer filter selects a family", mod.state.task_filter_family == 1)
+if item_search then item_search.on_change("ironbar") end
+check("item search updates case-insensitively", mod.state.task_search == "ironbar")
+rendered = {}
+mod.render_tasks_page(scroll_surface, 1024, 768)
+local filtered_rows, other_family = 0, false
+for _, spec in ipairs(rendered) do
+    if spec.id and string.find(spec.id, "^tq_1_task_%d+_name$") then
+        filtered_rows = filtered_rows + 1
+    elseif spec.id == "tq_2_header" then
+        other_family = true
+    end
+end
+check("printer and item filters narrow the task list", filtered_rows == 24 and not other_family)
+if first_down then first_down.on_click() end
+local last_reorder
+for i = #net_requests, 1, -1 do
+    if net_requests[i].method == "printers.reorder" then
+        last_reorder = net_requests[i]
+        break
+    end
+end
+check("reordering routes through printers.reorder",
+    last_reorder and last_reorder.payload.task_id == "queue-1" and
+    last_reorder.payload.direction == "down")
+mod.state.controller_state.tasks = {}
+mod.state.task_filter_family = nil
+mod.state.task_search = ""
+mod.state.task_collapsed = {}
+
+mod.state.create_family = "TestFam"
+mod.state.create_recipe = "IronBar"
 mod.state.preferences.selected_quantity = 4
 
 rid = mod.submit_request()
@@ -342,8 +516,8 @@ end
 
 print("\n--- Test 3b: an unresolvable recipe is refused (no printers.request) ---")
 local reqs_before = (#net_requests)
-mod.state.preferences.selected_family = "TestFam"
-mod.state.preferences.selected_recipe = "GhostRecipe"  -- not in the config
+mod.state.create_family = "TestFam"
+mod.state.create_recipe = "GhostRecipe"  -- not in the config
 local rid_refuse = mod.submit_request()
 check("submit_request refused with nil when the recipe cannot be resolved", rid_refuse == nil)
 check("no new printers.request was issued for an unresolvable recipe",
@@ -358,8 +532,8 @@ check("no new printers.request was issued for an unresolvable recipe",
 
 print("\n--- Test 3c: an un-hashable reagent refuses the submit (no crash, no request) ---")
 local reqs_before3c = #net_requests
-mod.state.preferences.selected_family = "BadFam"
-mod.state.preferences.selected_recipe = "BadItem"  -- its only reagent cannot be hashed
+mod.state.create_family = "BadFam"
+mod.state.create_recipe = "BadItem"  -- its only reagent cannot be hashed
 local rid_hash = mod.submit_request()
 check("submit_request refused with nil when a reagent cannot be hashed to a prefab_hash",
     rid_hash == nil)
@@ -390,8 +564,8 @@ end
 -- Baseline: with an empty map the console falls back to hashing the RAW catalog
 -- key ('Iron') -- the pre-bridge behaviour every other test relies on.
 mod.state.reagent_item_map = {}
-mod.state.preferences.selected_family = "TestFam"
-mod.state.preferences.selected_recipe = "IronBar"
+mod.state.create_family = "TestFam"
+mod.state.create_recipe = "IronBar"
 mod.state.preferences.selected_quantity = 1
 mod.submit_request()
 local key_raw = last_cost_vector_key()
@@ -447,6 +621,21 @@ check("a printers.cancel was issued", last_cancel ~= nil)
 check("cancel targeted LuaC.Printer.Controller", last_cancel and last_cancel.target == "LuaC.Printer.Controller")
 check("cancel carried task_id", last_cancel and last_cancel.payload.task_id == "task-1")
 check("cancel carried requester_id", last_cancel and type(last_cancel.payload.requester_id) == "string")
+
+print("\n--- Test 4b: reorder routes task id and direction through printers.reorder ---")
+mod.reorder_task("task-2", "up")
+local last_reorder
+for i = #net_requests, 1, -1 do
+    if net_requests[i].method == "printers.reorder" then
+        last_reorder = net_requests[i]
+        break
+    end
+end
+check("reorder carries task_id and direction",
+    last_reorder and last_reorder.payload.task_id == "task-2" and
+    last_reorder.payload.direction == "up")
+check("reorder carries requester_id",
+    last_reorder and type(last_reorder.payload.requester_id) == "string")
 
 -- ================== Test 5: no storage contact even after many ops ==================
 
