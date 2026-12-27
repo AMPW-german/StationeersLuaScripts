@@ -8,6 +8,11 @@ local homebaseZ = 980 -- Homebase world Z coordinate.
 --#endregion
 
 local LT = ic.enums.LogicType
+local SUIT_PREFAB_HASHES = {
+    [hash("ItemHardSuit")] = true,
+    [hash("ItemSuitHARM")] = true,
+    [hash("ItemSuitAegis")] = true,
+}
 local REFRESH_INTERVAL = 0.25
 local refreshElapsed = REFRESH_INTERVAL
 local STATUS_WIDTH = 180
@@ -47,6 +52,10 @@ local function safeReadId(ref, logicType, quiet)
     return nil
 end
 
+local function isSupportedSuitHash(prefabHash)
+    return prefabHash ~= nil and SUIT_PREFAB_HASHES[math.floor(prefabHash)] == true
+end
+
 local function findSuitRef()
     local ok, devicesOrError = pcall(ic.device_list)
     if not ok then
@@ -59,17 +68,23 @@ local function findSuitRef()
         return nil
     end
 
+    local fallbackRef = nil
     for _, device in ipairs(devices) do
         local ref = math.floor(tonumber(device.ref_id) or 0)
         if ref ~= 0
             and safeReadId(ref, LT.Filtration, true) ~= nil
             and safeReadId(ref, LT.RatioOxygen, true) ~= nil
-            and safeReadId(ref, LT.Pressure, true) ~= nil then
-            return ref
+            and safeReadId(ref, LT.Pressure, true) ~= nil
+            and isSupportedSuitHash(safeReadId(ref, LT.PrefabHash, true)) then
+            local entityState = safeReadId(ref, LT.EntityState, true)
+            if entityState ~= nil and entityState >= 0 then
+                return ref
+            end
+            fallbackRef = fallbackRef or ref
         end
     end
 
-    return nil
+    return fallbackRef
 end
 
 local function formatStormTimer(seconds)
@@ -255,7 +270,7 @@ buildHud = function()
     local statusY = 16
     local statusX = math.max(0, width - statusWidth - rightEdgeOffset)
     local suitRef = findSuitRef()
-    local hardsuitAvailable = suitRef ~= nil
+    local suitAvailable = suitRef ~= nil
     local stormSetting = suitRef and safeReadId(suitRef, LT.Setting) or nil
     local pressureSetting = suitRef and safeReadId(suitRef, LT.PressureSetting) or nil
     local stormSeconds = stormSetting and math.floor(math.abs(stormSetting)) or 0
@@ -378,10 +393,10 @@ buildHud = function()
         style = { font_size = 28, color = "#EF4444", align = "center" },
     })
     hud:element({
-        id = "hardsuit_unavailable",
+        id = "suit_unavailable",
         type = "label",
         rect = { unit = "px", x = statusX, y = statusY + 28, w = statusWidth, h = 20 },
-        props = { text = "HARDSUIT NOT AVAILABLE", visible = not hardsuitAvailable },
+        props = { text = "SUIT NOT AVAILABLE", visible = not suitAvailable },
         style = { font_size = 14, color = "#EF4444", align = "right" },
     })
     hud:commit()

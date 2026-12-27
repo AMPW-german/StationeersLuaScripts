@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CustomRecipes>
+  <!-- Runtime-injected recipes that cannot be discovered from mod XML. -->
+  <Mod WorkshopId="3845916445">
+    <AutolatheRecipes>
+      <RecipeData>
+        <PrefabName>ItemBook</PrefabName>
+        <Recipe>
+          <Time>5</Time>
+          <Energy>100</Energy>
+          <Iron>1</Iron>
+          <Silicon>1</Silicon>
+        </Recipe>
+        <RecipeTier>TierOne</RecipeTier>
+      </RecipeData>
+    </AutolatheRecipes>
+
+    <ElectronicsPrinterRecipes>
+      <RecipeData>
+        <PrefabName>ItemKitWeatherComms</PrefabName>
+        <Recipe>
+          <Time>10</Time>
+          <Energy>1000</Energy>
+          <Iron>8</Iron>
+          <Gold>3</Gold>
+          <Copper>5</Copper>
+          <Steel>10</Steel>
+        </Recipe>
+        <RecipeTier>TierOne</RecipeTier>
+      </RecipeData>
+    </ElectronicsPrinterRecipes>
+
+    <!-- Dynamic Storms 1.0.1 clones ItemRocketDeepScanningHead's recipe and adds Stellite/Waspaloy. -->
+    <RocketManufactoryRecipes>
+      <RecipeData>
+        <PrefabName>ItemRocketWeatherScannerHead</PrefabName>
+        <Recipe>
+          <Time>60</Time>
+          <Energy>60000</Energy>
+          <Copper>3</Copper>
+          <Gold>2</Gold>
+          <Stellite>10</Stellite>
+          <Waspaloy>5</Waspaloy>
+        </Recipe>
+        <RecipeTier>TierOne</RecipeTier>
+      </RecipeData>
+    </RocketManufactoryRecipes>
+  </Mod>
+</CustomRecipes>

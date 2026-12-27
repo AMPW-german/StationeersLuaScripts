@@ -2,8 +2,8 @@
 """tools/generate_printer_catalog.py
 
 Generate the printer recipe catalog for the StationeersLua printer-automation
-plan (plan-388f267c1912da2a.md). Reads a Stationeers ``modconfig.xml``,
-determines which mods are *enabled*, parses the vanilla recipe data plus every
+plan (plan-388f267c1912da2a.md). Reads a saved Stationeers profile or
+``modconfig.xml``, determines which mods are *enabled*, parses vanilla data plus every
 enabled mod's recipe contributions, resolves overrides deterministically,
 validates the result, and emits a Lua 5.1 catalog module (``PrinterCatalog.lua``).
 
@@ -48,6 +48,9 @@ Design notes / why it does what it does:
 * Out-of-scope production families (furnaces, automated oven, packaging,
   recycling, reagent grinder, ...) are excluded automatically because their
   containers are not in ``CONTAINER_TO_FAMILY``.
+* ``tools/custom_recipes.xml`` is a hand-maintained overlay for recipes that
+  binary mods inject at runtime. Entries are keyed by workshop id and merge at
+  that mod's normal load-order position only when the mod is enabled.
 * Determinism: families, prefabs, reagents and sources are emitted in a sorted /
   stable order, and the catalog revision is a SHA-256 over the canonical
   *effective content* + *effective source order* + reagent metadata, all
@@ -57,11 +60,11 @@ Design notes / why it does what it does:
 Standard library only. No third-party dependencies, no new runtime mod.
 
 Usage:
-  python tools/generate_printer_catalog.py \
-      --game-root "D:/SteamLibrary/steamapps/common/Stationeers" \
-      --mod-config "C:/Users/AMPW/Documents/My Games/Stationeers/modconfig.xml" \
-      [--profile "C:/Users/AMPW/Documents/My Games/Stationeers/profiles/modded.xml"] \
-      [--out-dir DIR] [--check] [--allow-conflicts]
+  python tools/generate_printer_catalog.py
+
+On Windows, this detects the Steam installation and prompts for a profile
+under Documents/My Games/Stationeers/profiles. Use --game-root to override
+discovery, and --profile FILE or --mod-config FILE to skip the prompt.
 """
 from __future__ import annotations
 
@@ -73,6 +76,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation, getcontext
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 getcontext().prec = 40
@@ -107,6 +111,10 @@ ALL_FAMILIES = PRINTER_FAMILIES + ["ingots"]
 # with require("PrinterCatalog"). Kept as a single constant so the source
 # annotation and the documented require target can never drift.
 MODULE_NAME = "PrinterCatalog"
+
+# Hand-maintained overlays for recipes injected at runtime by binary mods.
+CUSTOM_RECIPES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "custom_recipes.xml")
 
 # <Recipe> children that are NOT reagent costs.
 _NON_REAGENT_KEYS = {"Time", "Energy", "Output", "TimeScale"}
@@ -210,6 +218,23 @@ def parse_mod_config(path: str) -> List[Tuple[bool, str, str]]:
         raw = _element_path_el(l.find("Path"))
         wid = raw[len("Workshop_"):] if raw.startswith("Workshop_") else raw
         out.append((enabled, wid, raw))
+    return out
+
+
+def parse_mod_profile(path: str) -> List[Tuple[bool, str, str]]:
+    """The profile lists enabled mods in load order, including vanilla Core."""
+    root = ET.parse(path).getroot()
+    if root.tag != "ModProfile":
+        raise CatalogError("not a Stationeers ModProfile: %s" % path)
+    out = []
+    for mod in root.findall("Mod"):
+        if mod.get("Source") == "Core":
+            continue
+        stored = mod.get("DirectoryPath", "")
+        label = (mod.get("WorkshopHandle") if mod.get("Source") == "Workshop"
+                 else mod.get("ModID"))
+        out.append((True, label or os.path.basename(stored) or mod.get("Name", "unknown"),
+                    stored))
     return out
 
 
@@ -401,6 +426,40 @@ def iter_recipe_candidates(path: str, source_label: str,
                                     os.path.basename(path), container.tag,
                                     idx, known)
             idx += 1
+
+
+def load_custom_recipe_candidates(path: str, known: Optional[set]) -> Dict[str, List[Candidate]]:
+    """Load hand-maintained runtime-recipe overlays, keyed by workshop id."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as e:
+        raise CatalogError("malformed XML in %s: %s" % (path, e))
+    if root.tag != "CustomRecipes":
+        raise CatalogError("%s root must be <CustomRecipes>" % path)
+
+    out: Dict[str, List[Candidate]] = {}
+    for mod_el in root.findall("Mod"):
+        wid = (mod_el.get("WorkshopId") or "").strip()
+        if not wid:
+            raise CatalogError("%s has a <Mod> without WorkshopId" % path)
+        if wid in out:
+            raise CatalogError("%s has duplicate <Mod WorkshopId=%r>" % (path, wid))
+        cands: List[Candidate] = []
+        idx = 0
+        for container in mod_el:
+            if container.tag not in CONTAINER_TO_FAMILY:
+                raise CatalogError("%s has unknown recipe container <%s>" %
+                                   (path, container.tag))
+            family = CONTAINER_TO_FAMILY[container.tag]
+            for rd in container.findall("RecipeData"):
+                cands.append(parse_recipe_data(rd, family, wid,
+                                               os.path.basename(path),
+                                               container.tag, idx, known))
+                idx += 1
+        out[wid] = cands
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -704,12 +763,13 @@ def gather_known_reagents(catalog: Catalog) -> set:
 # Build orchestration
 # ---------------------------------------------------------------------------
 
-def build_catalog(game_root: str, mod_config_path: str,
+def build_catalog(game_root: str, mod_config_path: Optional[str],
                   profile_path: Optional[str] = None,
                   mod_base: Optional[str] = None,
                   allow_conflicts: bool = False):
     """Build and validate the effective catalog from vanilla + enabled mods."""
-    entries = parse_mod_config(mod_config_path)
+    entries = (parse_mod_profile(profile_path) if profile_path
+               else parse_mod_config(mod_config_path))
 
     mod_dirs: List[Tuple[str, str]] = []
     missing: List[Tuple[str, str, str]] = []
@@ -731,6 +791,7 @@ def build_catalog(game_root: str, mod_config_path: str,
     catalog.sources_meta.append({"type": "vanilla", "path": vanilla_data})
     vanilla_cands = collect_candidates(vanilla_data, "vanilla", known)
     catalog.apply_source_in_order("vanilla", vanilla_cands)
+    custom_cands = load_custom_recipe_candidates(CUSTOM_RECIPES_PATH, known)
 
     for wid, mdir in mod_dirs:
         if not os.path.isdir(mdir):
@@ -740,6 +801,7 @@ def build_catalog(game_root: str, mod_config_path: str,
             })
             continue
         mod_cands = collect_candidates(mdir, wid, known)
+        mod_cands.extend(custom_cands.get(wid, []))
         catalog.apply_source_in_order(wid, mod_cands)
 
     # Mod display names for the console's source filter (About/About.xml).
@@ -1061,6 +1123,55 @@ def emit_test_script(catalog: Catalog,
 # CLI
 # ---------------------------------------------------------------------------
 
+def find_game_root() -> Optional[Path]:
+    """Find Stationeers in the Windows Steam installation or a secondary library."""
+    if os.name != "nt":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            steam = Path(winreg.QueryValueEx(key, "SteamPath")[0])
+    except OSError:
+        return None
+
+    libraries = [steam]
+    try:
+        vdf = (steam / "steamapps" / "libraryfolders.vdf").read_text(encoding="utf-8-sig")
+    except OSError:
+        pass
+    else:
+        libraries.extend(Path(path.replace("\\\\", "\\"))
+                         for path in re.findall(r'^\s*"path"\s+"([^"]+)"', vdf, re.M))
+    for library in libraries:
+        game = library / "steamapps" / "common" / "Stationeers"
+        if (game / "rocketstation_Data" / "StreamingAssets" / "Data").is_dir():
+            return game
+    return None
+
+
+def select_profile(profiles_dir: Path) -> Path:
+    profiles = sorted((p for p in profiles_dir.glob("*.xml") if p.is_file()),
+                      key=lambda p: p.name.casefold())
+    if not profiles:
+        raise CatalogError("no profiles found in %s; use --profile or --mod-config"
+                           % profiles_dir)
+
+    print("Stationeers profiles:")
+    for index, profile in enumerate(profiles, 1):
+        print("  %d. %s" % (index, profile.stem))
+    while True:
+        try:
+            choice = int(input("Select a profile number: "))
+        except (EOFError, KeyboardInterrupt):
+            raise CatalogError("profile selection cancelled") from None
+        except ValueError:
+            choice = 0
+        if 1 <= choice <= len(profiles):
+            return profiles[choice - 1]
+        print("Enter a number from 1 to %d." % len(profiles))
+
+
 def _check_or_write(content: str, path: str, write: bool, label: str) -> int:
     if not os.path.isfile(path):
         if write:
@@ -1133,12 +1244,13 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         description="Generate the Stationeers printer recipe catalog "
                     "from vanilla + enabled mods.")
-    p.add_argument("--game-root", required=True,
-                   help="Stationeers install root (contains rocketstation_Data/...).")
-    p.add_argument("--mod-config", required=True,
-                   help="modconfig.xml listing enabled/disabled mods.")
+    p.add_argument("--game-root",
+                   help="Stationeers install root (default: detect via Steam on Windows).")
+    p.add_argument("--mod-config",
+                   help="Use this modconfig.xml instead of prompting for a profile.")
     p.add_argument("--profile",
-                   help="Optional active profile (modded.xml) for reference only.")
+                   help="Use this saved profile XML without prompting (takes priority "
+                        "over --mod-config).")
     p.add_argument("--mod-base",
                    help="Override workshop base dir (each mod -> <base>/<id>); "
                         "for hermetic tests using a repo copy of modconfig.")
@@ -1159,9 +1271,20 @@ def main(argv=None) -> int:
     out_dir = args.out_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     catalog_lua_path = os.path.join(out_dir, "PrinterCatalog.lua")
 
-    catalog, entries, mod_dirs, missing = build_catalog(
-        args.game_root, args.mod_config, args.profile,
-        mod_base=args.mod_base, allow_conflicts=args.allow_conflicts)
+    game_root = args.game_root or find_game_root()
+    if not game_root:
+        p.error("could not find the Stationeers Steam installation; pass --game-root")
+
+    try:
+        profile = args.profile
+        if not profile and not args.mod_config:
+            profile = select_profile(Path.home() / "Documents" / "My Games"
+                                     / "Stationeers" / "profiles")
+        catalog, entries, mod_dirs, missing = build_catalog(
+            game_root, args.mod_config, profile,
+            mod_base=args.mod_base, allow_conflicts=args.allow_conflicts)
+    except (CatalogError, OSError, ET.ParseError) as exc:
+        p.exit(1, "%s: %s\n" % (p.prog, exc))
 
     catalog_lua = emit_catalog(catalog)
 
